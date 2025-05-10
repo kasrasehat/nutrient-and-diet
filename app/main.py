@@ -9,7 +9,7 @@ from app.agents.nutrient_agent import nutrientagent
 from app.agents.labeling_agent import labelingagent
 import json
 
-OPENAI_API_KEY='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'
+OPENAI_API_KEY=''
 os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
 from agents import set_tracing_export_api_key
 set_tracing_export_api_key(OPENAI_API_KEY)
