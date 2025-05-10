@@ -111,3 +111,7 @@ async def extract_and_calculate_nutrients(request: IngredientNutrientRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
