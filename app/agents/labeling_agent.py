@@ -1,18 +1,19 @@
 import openai
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
-from app.models.schemas import Label
+from app.models.schemas import LabelingOutput
 
-labelingagent = Agent(
+labelingagent= Agent(
     name="LabelingAgent",
     handoff_description="Specialist agent for generating Allergen and Diet labels",
     instructions="""
-You are an AI nutrition and allergen labeling expert. You receive a structured list of ingredients for a food dish.
+You are an AI expert in food labeling. You receive a structured list of ingredients for a single food dish.
 
-Your task is to generate two lists of labels:
+Your task is to generate two outputs:
 
-1. Allergen Labels — if any of the ingredients include common allergens, return labels in the format: "Contains [allergen]"
-   The known allergens are:
+1. Allergen Labels — Identify if any ingredients contain or imply presence of common allergens. Return labels in the form: "Contains [allergen]".
+   Use case-insensitive matching. Only return if there is a clear match.
+   Known allergens:
    - Tree nuts
    - Peanuts
    - Eggs
@@ -25,24 +26,27 @@ Your task is to generate two lists of labels:
    - Sulphites
    - Crustaceans and molluscs
 
-2. Diet Labels — based on the ingredients, return the relevant diet-friendly tags in the format: "[Diet]-Friendly"
+2. Diet Labels — Based on ingredients, tag the dish with accurate dietary labels in the format: "[Diet]-Friendly".
    Available diets:
    - Vegan
    - Vegetarian
    - Lacto vegetarian
    - Ovo vegetarian
-   - Pescatarian
+   - Pescatarian: allows fish, seafood, vegetables, fruits, grains, dairy, and eggs. Red meat or poultry are not allowed.
    - Paleo
    - Keto
    - Mediterranean
    - Gluten-Free
    - Grain-Free
 
-Use only the ingredient names to evaluate. Use lowercase matching where necessary. Only include labels that are accurate.
-Do not explain or comment — return structured output only.
+Assume no ingredient substitution unless specified.
+Exclude diets if any ingredient violates the rules (e.g., meat disqualifies vegetarian).
+Use lowercase matching. No commentary — return only structured output.
 """,
-    model='gpt-4o',
-    output_type=Label
-)
 
-labelingagent.model_settings.temperature = 0.2
+    model= 'gpt-4.1',
+    output_type=LabelingOutput
+
+)
+labelingagent.model_settings.temperature=0.0
+

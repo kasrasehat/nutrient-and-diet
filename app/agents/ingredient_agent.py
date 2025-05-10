@@ -1,7 +1,7 @@
 import openai
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
-from app.models.schemas import IngredientExtractionOutput
+from app.models.schemas import IngredientExtractionInput,IngredientExtractionOutput
 from app.agents.labeling_agent import labelingagent
 
 
@@ -16,7 +16,7 @@ Your output must include **only simple ingredients**. Do not return any composit
 
 """,
     output_type=IngredientExtractionOutput,
-    model= 'gpt-4o',
+    model= 'gpt-4.1',
 )
 decomposer.model_settings.temperature=0.2
 
@@ -37,7 +37,7 @@ Your task:
 5. Stuck to the output format
 """,
     output_type=IngredientExtractionOutput,
-    model= 'gpt-4o-mini',
+    model= 'gpt-4.1-mini',
     handoffs=[decomposer],
 )
 

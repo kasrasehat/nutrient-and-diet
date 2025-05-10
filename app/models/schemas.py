@@ -1,36 +1,124 @@
 from pydantic import BaseModel, Field
 from enum import Enum
-from typing import List, Optional
-
-class UnitEnum(str, Enum):
-    gram = "g"
-    milliliter = "ml"
-    teaspoon = "teaspoon"
-    count = "count"
-
-class SubIngredient(BaseModel):
-    name: str
-    amount: float
-    unit: UnitEnum
-
-class Ingredient(BaseModel):
-    name: str
-    amount: Optional[float] = None
-    unit: Optional[UnitEnum] = None
-    sub_ingredients: Optional[List[SubIngredient]] = None
-
-class IngredientExtractionOutput(BaseModel):
-    dish_name: str
-    ingredients: List[Ingredient]
-
-class IngredientRequest(BaseModel):
-    dish_name: str
-    cuisine: Optional[str] = None
-    description: Optional[str] = None
+from typing import List, Optional, Literal
 
 class Label(BaseModel):
+    # dish_name: str
     allergen_labels: List[str]
     diet_labels: List[str]
 
-class LabelRequest(BaseModel):
-    ingredients: List[str]
+
+class UnitEnum(str, Enum):
+    gram = "g"
+    miligram = "mg"
+    microgram = "µg"
+    milliliter = "ml"
+    teaspoon = "tsp"
+    count = "count"
+    tablespoon = "tbsp"
+
+class IngredientExtractionInput(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+    cuisine_type: Optional[str] = None
+
+class SubIngredient(BaseModel):
+    name: str = Field(description="Name of the sub-ingredient inside a composite ingredient")
+    amount: float = Field(description="Estimated amount per serving")
+    unit: UnitEnum  = Field(description="Unit of measurement, e.g., 'g', 'ml'")
+
+
+class Ingredient(BaseModel):
+    name: str = Field(description="Name of the ingredient (simple or composite)")
+    amount: Optional[float] = Field(default=None, description="Estimated amount per serving")
+    unit: Optional[UnitEnum ] = Field(default=None, description="Unit of measurement")
+    sub_ingredients: Optional[List[SubIngredient]] = Field(
+        default=None,
+        description="List of sub-ingredients if this is a composite ingredient"
+    )
+
+
+class IngredientExtractionOutput(BaseModel):
+    dish_name: str = Field(description="Name of the food dish")
+    ingredients: List[Ingredient] = Field(description="List of ingredients with optional sub-ingredients")
+
+class NutrientField(BaseModel):
+    value: float
+    source: Literal[
+        "CNF", "USDA", "AI-Estimate", "McCance", "CIQUAL", "NEVO", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "NZFCD", "INFOODS"
+    ]
+    unit: str
+
+    class Config:
+        extra = "forbid"  # Prevent accidental fields
+
+
+# Define subclasses that override the unit at runtime
+class kCalField(NutrientField):
+    def __init__(self, **data):
+        data["unit"] = "kCal"
+        super().__init__(**data)
+
+class GramField(NutrientField):
+    def __init__(self, **data):
+        data["unit"] = "g"
+        super().__init__(**data)
+
+class MilligramField(NutrientField):
+    def __init__(self, **data):
+        data["unit"] = "mg"
+        super().__init__(**data)
+
+class MicrogramField(NutrientField):
+    def __init__(self, **data):
+        data["unit"] = "µg"
+        super().__init__(**data)
+
+
+# Macronutrients (always in grams)
+class Macronutrients(BaseModel):
+    protein: GramField
+    carbohydrates: GramField
+    fats: GramField
+
+
+# Micronutrients (specific locked units)
+class Micronutrients(BaseModel):
+    vitamin_c: MilligramField
+    vitamin_a: MicrogramField
+    iron: MilligramField
+    calcium: MilligramField
+    sodium: MilligramField
+
+
+# Full Output
+class NutrientOutput(BaseModel):
+    dish_name: str
+    calories: kCalField
+    macronutrients: Macronutrients
+    micronutrients: Micronutrients
+
+# Full Input for when the nutrien agent run independently
+class NutrientCalculationInput(BaseModel):
+    dish_name: str
+    source: str  # e.g., "CNF", "USDA"
+    ingredients: List[Ingredient]
+
+
+class FoodLabelingInput(BaseModel):
+    dish_name: str
+    ingredients: List[Ingredient]
+
+class LabelingOutput(BaseModel):
+    allergen_labels: List[str]
+    diet_labels: List[str]
+
+class IngredientNutrientRequest(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+    cuisine_type: Optional[str] = None
+    source: str
+
+
+
