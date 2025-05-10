@@ -1,0 +1,69 @@
+name: IntRest AI Services Docker Build & Push
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Build Docker image
+        run: |
+          DOCKER_BUILDKIT=1 docker build -t ai-services:${{ github.run_number }} .
+
+      - name: Save Docker image to tar
+        run: |
+          docker save ai-services:${{ github.run_number }} > ai-services.tar
+          ls -lh ai-services.tar  # Verify file exists
+
+      - name: Push image to IntRest server
+        uses: appleboy/scp-action@master
+        with:
+          host: ${{ secrets.INTREST_HOST }}
+          username: ${{ secrets.INTREST_USERNAME }}
+          key: ${{ secrets.INTREST_SSH_KEY }}
+          source: "ai-services.tar"
+          target: "/opt/docker-images/"
+          overwrite: true
+          debug: true
+          port: 22  # Add explicit port
+          timeout: 60s  # Increase timeout
+
+      # Add a debug step before scp
+      - name: Debug SSH Connection
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.INTREST_HOST }}
+          username: ${{ secrets.INTREST_USERNAME }}
+          key: ${{ secrets.INTREST_SSH_KEY }}
+          debug: true
+          script: |
+            whoami
+            pwd
+            ls -la ~/.ssh
+
+      - name: Load image on remote server
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.INTREST_HOST }}
+          username: ${{ secrets.INTREST_USERNAME }}
+          key: ${{ secrets.INTREST_SSH_KEY }}
+          script: |
+            mkdir -p /opt/docker-images
+            docker load -i /opt/docker-images/ai-services.tar
+            echo "Image ai-services:${{ github.run_number }} loaded successfully"
+            ls -lh /opt/docker-images/ai-services.tar
+            rm -f /opt/docker-images/ai-services.tar
+
+      - name: Cleanup
+        run: |
+          rm -f ai-services.tar
