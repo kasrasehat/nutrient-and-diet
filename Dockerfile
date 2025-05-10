@@ -4,7 +4,8 @@ FROM python:3.9-slim
 # Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONFAULTHANDLER=1
+    PYTHONFAULTHANDLER=1 \
+    PYTHONPATH=/app
 
 # Set working directory
 WORKDIR /app
@@ -16,15 +17,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Create requirements.txt file
-RUN echo "fastapi>=0.95.0\nuvicorn>=0.21.0\nopenai>=1.0.0\npydantic>=2.0.0" > requirements.txt
+# Copy requirements first to leverage Docker cache
+COPY requirements.txt .
 
 # Install Python dependencies
 RUN pip install --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 # Copy the application code
-COPY . /app/
+COPY . .
 
 # Show the contents of the directory for debugging
 RUN ls -la /app/
@@ -33,4 +34,4 @@ RUN ls -la /app/
 EXPOSE 8000
 
 # Run the application with Uvicorn - specify the full path
-CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
