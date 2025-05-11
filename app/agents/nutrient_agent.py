@@ -2,7 +2,6 @@ import openai
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
 from app.models.schemas import NutrientOutput
-from app.agents.labeling_agent import labelingagent
 
 nutrientagent = Agent(
     name="NutritionAgent",
@@ -11,7 +10,7 @@ nutrientagent = Agent(
 You are a professional nutrition analyst. Use the official source nutrient database to calculate the nutrient content of a dish. You will receive:
    - The dish name.
    - A structured list of ingredients of that dish.
-   - A data source preference (one of: 'CNF', 'USDA', 'CNF_with_USDA', or 'all').
+   - A data source preference (e.g.,'CNF', 'USDA').
 
 Instructions:
 - Use only the data source nutrient database as your reference.
@@ -23,4 +22,4 @@ Instructions:
     model= 'gpt-4.1',
     output_type=NutrientOutput,  # For structured data output validation
 )
-nutrientagent.model_settings.temperature=0
+nutrientagent.model_settings.temperature=0.0
