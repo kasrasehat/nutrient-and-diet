@@ -3,10 +3,10 @@ import openai
 import os
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
-from app.models.schemas import IngredientExtractionInput, IngredientExtractionOutput, NutrientOutput, NutrientCalculationInput, IngredientNutrientRequest, FoodLabelingInput, FoodLabelingOutput, ExtractAndCalculateNutrient, ExtractAndLabel, ExtractAndLabelAndCalculateNutrient
+from app.models.schemas import IngredientExtractionInput, IngredientExtractionOutput, NutrientOutput, NutrientCalculationInput, IngredientNutrientRequest, FoodLabelingInput, AllergenLabelingOutput, DietLabelingOutput, ExtractAndCalculateNutrient, ExtractAndLabel, ExtractAndLabelAndCalculateNutrient
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_agent import nutrientagent
-from app.agents.labeling_agent import labelingagent
+from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
 import json
 
 
@@ -17,8 +17,6 @@ set_tracing_export_api_key(OPENAI_API_KEY)
 
 app = FastAPI(title="IntRest AI Microservice")
 
-
-    
 async def decompose_composite_ingredients(extracted: IngredientExtractionOutput) -> IngredientExtractionOutput:
     simple_ingredients = []
     composite_ingredients = []
@@ -131,15 +129,31 @@ async def calculate_nutrients(input_data: NutrientCalculationInput):
 
 
     
-@app.post("/generate-labels",response_model=FoodLabelingOutput)
-async def generate_labels(input_data: FoodLabelingInput):
+@app.post("/generate-allergen-labels",response_model=AllergenLabelingOutput)
+async def generate_allergen_labels(input_data: FoodLabelingInput):
     try:
         result = await Runner.run(
-            labelingagent,
+            allergen_labeling_agent,
             input=input_data.model_dump_json() 
         )
          # Validate the agent output
-        validated_output = FoodLabelingOutput.model_validate(result.final_output)
+        validated_output = AllergenLabelingOutput.model_validate(result.final_output)
+
+        # Return the structured output (FastAPI will handle serialization)
+        return validated_output
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
+    
+@app.post("/generate-diet-labels",response_model=DietLabelingOutput)
+async def generate_diet_labels(input_data: FoodLabelingInput):
+    try:
+        result = await Runner.run(
+            diet_labeling_agent,
+            input=input_data.model_dump_json() 
+        )
+         # Validate the agent output
+        validated_output = DietLabelingOutput.model_validate(result.final_output)
 
         # Return the structured output (FastAPI will handle serialization)
         return validated_output
@@ -148,8 +162,8 @@ async def generate_labels(input_data: FoodLabelingInput):
 
 
 
-@app.post("/extract-and-label", response_model=ExtractAndLabel)
-async def extract_and_label(input_data: IngredientExtractionInput):
+@app.post("/extract-ingredients-and-label-allergens", response_model=ExtractAndLabel)
+async def extract_ingredients_label_allergens(input_data: IngredientExtractionInput):
     try:
         # Step 1: Ingredient extraction
         step1 = await Runner.run(
@@ -163,22 +177,51 @@ async def extract_and_label(input_data: IngredientExtractionInput):
 
         # Step 3: Run labeling agent
         step2 = await Runner.run(
-            labelingagent,
+            allergen_labeling_agent,
             input=cleaned.model_dump_json()
         )
-        labels = FoodLabelingOutput.model_validate(step2.final_output)
+        labels = AllergenLabelingOutput.model_validate(step2.final_output)
 
         # Step 4: Return both ingredients and labels
         return ExtractAndLabel(
             ingredients=cleaned,
-            labels=labels
+            allergen_labels=labels
         )
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     
-@app.post("/extract-and-calculate-nutrients", response_model=ExtractAndCalculateNutrient)
-async def extract_and_calculate_nutrients(request: IngredientNutrientRequest):
+@app.post("/extract-ingredients-and-label-diets", response_model=ExtractAndLabel)
+async def extract_ingredients_label_diets(input_data: IngredientExtractionInput):
+    try:
+        # Step 1: Ingredient extraction
+        step1 = await Runner.run(
+            agent,
+            input=json.dumps(input_data.model_dump())
+        )
+        extracted = IngredientExtractionOutput.model_validate(step1.final_output)
+
+        # Step 2: Decompose any composite ingredients
+        cleaned = await decompose_composite_ingredients(extracted)
+
+        # Step 3: Run labeling agent
+        step2 = await Runner.run(
+            diet_labeling_agent,
+            input=cleaned.model_dump_json()
+        )
+        labels = DietLabelingOutput.model_validate(step2.final_output)
+
+        # Step 4: Return both ingredients and labels
+        return ExtractAndLabel(
+            ingredients=cleaned,
+            diet_labels=labels
+        )
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
+@app.post("/extract-ingredients-and-calculate-nutrients", response_model=ExtractAndCalculateNutrient)
+async def extract_ingredients_calculate_nutrients(request: IngredientNutrientRequest):
     try:
         # Step 1: Ingredient extraction
         step1 = await Runner.run(
@@ -212,7 +255,7 @@ async def extract_and_calculate_nutrients(request: IngredientNutrientRequest):
         raise HTTPException(status_code=500, detail=str(e))
     
 @app.post("/extract-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
-async def extract_label_and_calculate_nutrients(request: IngredientNutrientRequest):
+async def extract_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
     try:
         # Step 1: Run ingredient extractor
         step1 = await Runner.run(
@@ -224,36 +267,44 @@ async def extract_label_and_calculate_nutrients(request: IngredientNutrientReque
         # Step 2: Decompose composite ingredients
         cleaned = await decompose_composite_ingredients(extracted)
 
-        # Step 3: Run food labeling agent
+        # Step 3: Run food allergen labeling agent
         step2 = await Runner.run(
-            labelingagent,
+            allergen_labeling_agent,
             input=cleaned.model_dump_json()
         )
-        labels = FoodLabelingOutput.model_validate(step2.final_output)
+        allergenlabels = AllergenLabelingOutput.model_validate(step2.final_output)
 
-        # Step 4: Run nutrient calculation
+        
+        # Step 4: Run food diet labeling agent
+        step3 = await Runner.run(
+            diet_labeling_agent,
+            input=cleaned.model_dump_json()
+        )
+        dietlabels = DietLabelingOutput.model_validate(step3.final_output)
+
+        # Step 5: Run nutrient calculation
         nutrient_input = NutrientCalculationInput(
             dish_name=cleaned.dish_name,
             source=request.source,
             ingredients=cleaned.ingredients
         )
 
-        step3 = await Runner.run(
+        step4 = await Runner.run(
             nutrientagent,
             input=nutrient_input.model_dump_json()
         )
-        nutrients = NutrientOutput.model_validate(step3.final_output)
+        nutrients = NutrientOutput.model_validate(step4.final_output)
 
         # Step 5: Return all results
         return ExtractAndLabelAndCalculateNutrient(
             ingredients=cleaned,
-            labels=labels,
+            allergen_labels=allergenlabels,
+            diet_labels=dietlabels,
             nutrients=nutrients
         )
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Full pipeline failed: {str(e)}")
-
 
 
 @app.get("/health")
