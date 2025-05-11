@@ -1,7 +1,7 @@
 import openai
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
-from app.models.schemas import LabelingOutput
+from app.models.schemas import FoodLabelingOutput
 
 labelingagent= Agent(
     name="LabelingAgent",
@@ -45,7 +45,7 @@ Use lowercase matching. No commentary — return only structured output.
 """,
 
     model= 'gpt-4.1',
-    output_type=LabelingOutput
+    output_type=FoodLabelingOutput
 
 )
 labelingagent.model_settings.temperature=0.0
