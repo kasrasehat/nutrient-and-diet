@@ -1,30 +1,8 @@
 import openai
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
-from app.models.schemas import IngredientExtractionInput,IngredientExtractionOutput
-from app.agents.labeling_agent import labelingagent
+from app.models.schemas import IngredientExtractionOutput
 
-
-# decomposer = Agent(
-#     name="IngredientDecomposer",
-#     handoff_description="Specialist agent for decomposing complex ingredients to simple ingredients",
-#     instructions="""
-# You are a sous-chef AI agent that specializes in decomposing complex or composite ingredients into their basic, simple ingredients.
-# You will receive:
-# - The dish name
-# - A list of ingredients 
-
-# Your task:
-# 1. Replace any composite ingredient (e.g., "mayonnaise", "pizza dough", "tomato paste") with its component sub-ingredients and estimated amounts per serving.
-# 2. Leave simple ingredients unchanged.
-# 3. Do not include any composite ingredients in the output — only simple ingredients are allowed.
-# 4. Stuck to the output format
-
-# """,
-#     output_type=IngredientExtractionOutput,
-#     model= 'gpt-4.1',
-# )
-# decomposer.model_settings.temperature=0.2
 
 
 decomposer = Agent(
@@ -57,7 +35,7 @@ Your task:
     output_type=IngredientExtractionOutput,
     model='gpt-4.1'
 )
-decomposer.model_settings.temperature=0.0
+decomposer.model_settings.temperature=0.2
 
 
 
