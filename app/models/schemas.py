@@ -45,8 +45,8 @@ class IngredientExtractionOutput(BaseModel):
 class NutrientField(BaseModel):
     value: float
     source: Literal[
-        "CNF", "USDA", "AI-Estimate", "McCance", "CIQUAL", "NEVO", "NUBEL",
-        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "NZFCD", "INFOODS"
+        "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
     ]
     unit: str
 
@@ -103,8 +103,8 @@ class NutrientOutput(BaseModel):
 class NutrientCalculationInput(BaseModel):
     dish_name: str
     source: Literal[
-        "CNF", "USDA", "AI-Estimate", "McCance", "CIQUAL", "NEVO", "NUBEL",
-        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "NZFCD", "INFOODS"
+        "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
     ]
     ingredients: List[Ingredient]
 
@@ -113,8 +113,14 @@ class FoodLabelingInput(BaseModel):
     dish_name: str
     ingredients: List[Ingredient]
 
-class FoodLabelingOutput(BaseModel):
+# class FoodLabelingOutput(BaseModel):
+#     allergen_labels: List[str]
+#     diet_labels: List[str]
+
+class AllergenLabelingOutput(BaseModel):
     allergen_labels: List[str]
+
+class DietLabelingOutput(BaseModel):
     diet_labels: List[str]
 
 class IngredientNutrientRequest(BaseModel):
@@ -122,8 +128,8 @@ class IngredientNutrientRequest(BaseModel):
     description: Optional[str] = None
     cuisine_type: Optional[str] = None
     source: Literal[
-        "CNF", "USDA", "AI-Estimate", "McCance", "CIQUAL", "NEVO", "NUBEL",
-        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "NZFCD", "INFOODS"
+        "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
     ]
 
 class ExtractAndCalculateNutrient(BaseModel):
@@ -132,11 +138,13 @@ class ExtractAndCalculateNutrient(BaseModel):
 
 class ExtractAndLabel(BaseModel):
     ingredients: IngredientExtractionOutput
-    labels: FoodLabelingOutput
+    allergen_labels: Optional[AllergenLabelingOutput] = None
+    diet_labels: Optional[DietLabelingOutput] = None
 
 class ExtractAndLabelAndCalculateNutrient(BaseModel):
     ingredients: IngredientExtractionOutput
-    labels: FoodLabelingOutput
+    allergen_labels: AllergenLabelingOutput
+    diet_labels: DietLabelingOutput
     nutrients: NutrientOutput
 
 
