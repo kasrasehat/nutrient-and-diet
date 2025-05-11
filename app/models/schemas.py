@@ -102,7 +102,10 @@ class NutrientOutput(BaseModel):
 # Full Input for when the nutrien agent run independently
 class NutrientCalculationInput(BaseModel):
     dish_name: str
-    source: str  # e.g., "CNF", "USDA"
+    source: Literal[
+        "CNF", "USDA", "AI-Estimate", "McCance", "CIQUAL", "NEVO", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "NZFCD", "INFOODS"
+    ]
     ingredients: List[Ingredient]
 
 
@@ -110,7 +113,7 @@ class FoodLabelingInput(BaseModel):
     dish_name: str
     ingredients: List[Ingredient]
 
-class LabelingOutput(BaseModel):
+class FoodLabelingOutput(BaseModel):
     allergen_labels: List[str]
     diet_labels: List[str]
 
@@ -118,7 +121,22 @@ class IngredientNutrientRequest(BaseModel):
     dish_name: str
     description: Optional[str] = None
     cuisine_type: Optional[str] = None
-    source: str
+    source: Literal[
+        "CNF", "USDA", "AI-Estimate", "McCance", "CIQUAL", "NEVO", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "NZFCD", "INFOODS"
+    ]
 
+class ExtractAndCalculateNutrient(BaseModel):
+    ingredients: IngredientExtractionOutput
+    nutrients: NutrientOutput
+
+class ExtractAndLabel(BaseModel):
+    ingredients: IngredientExtractionOutput
+    labels: FoodLabelingOutput
+
+class ExtractAndLabelAndCalculateNutrient(BaseModel):
+    ingredients: IngredientExtractionOutput
+    labels: FoodLabelingOutput
+    nutrients: NutrientOutput
 
 
