@@ -38,7 +38,6 @@ Your task:
 decomposer.model_settings.temperature=0.2
 
 
-
 agent = Agent(
     name="IngredientExtractor",
     instructions="""
@@ -55,7 +54,10 @@ Your task:
    - If it is a **simple ingredient** (e.g., "onion", "salt"), set `"sub_ingredients": null`.
    - If it is a **composite ingredient** (e.g., "tomato paste", "mayonnaise", "pizza dough"), set `"sub_ingredients": []`.
      This signals the system to automatically hand off that ingredient to the IngredientDecomposer to break it down into its components.
-4. Stuck to the output format
+4. Ingredient names must be simple and normalized. 
+   - Remove any adjectives like "fresh", "organic", "chopped", "minced", "fried", "boiled", etc.
+   - Always use the base name, e.g., "mozzarella cheese" instead of "fresh mozzarella cheese", "basil" instead of "fresh basil leaves".
+5. Stuck to the output format.
 """,
     output_type=IngredientExtractionOutput,
     model= 'gpt-4.1',
