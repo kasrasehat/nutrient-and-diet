@@ -85,6 +85,7 @@ class IngredientExtractionOutput(BaseModel):
     cuisine_type: Optional[str] = None
 
 
+ 
 class NutrientField(BaseModel):
     nutrientName: NutrientNames
     value: float
@@ -96,7 +97,10 @@ class NutrientField(BaseModel):
 
     @field_validator('unit', mode='before')
     def normalize_unit(cls, v):
-        UNIT_ALIASES = {"ug": "µg", "mcg": "µg", "μg": "µg"}
+        UNIT_ALIASES = {
+            "ug": "µg", "mcg": "µg", "μg": "µg",
+            "iu": "IU"  
+        }
         return UNIT_ALIASES.get(v.lower(), v)
 
     @field_validator('value', mode='after')
@@ -109,15 +113,28 @@ class NutrientField(BaseModel):
             ("mg", "g"): 0.001,
             ("g", "mg"): 1000,
             ("µg", "mg"): 0.001,
-            ("mg", "µg"): 1000
+            ("mg", "µg"): 1000,
         }
 
+        # Special handling for IU to µg
+        if unit == "IU" and expected_unit == "µg":
+            if nutrient_name == "Vitamin D":
+                # 1 IU Vitamin D = 0.025 µg
+                info.data['unit'] = "µg"
+                return v * 0.025
+            elif nutrient_name == "Vitamin A":
+                # 1 IU Vitamin A = 0.3 µg
+                info.data['unit'] = "µg"
+                return v * 0.3
+
+        # General conversion
         if unit != expected_unit:
             conversion_key = (unit, expected_unit)
             if conversion_key in CONVERSION_FACTORS:
                 factor = CONVERSION_FACTORS[conversion_key]
                 info.data['unit'] = expected_unit
                 return v * factor
+
         return v
 
 
