@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator
 from enum import Enum
 from typing import List, Optional, Literal
 
@@ -27,13 +27,16 @@ EXPECTED_UNITS = {
     "Cholesterol": "mg"
 }
 
-# Conversion logic (if needed later)
-UNIT_CONVERSIONS = {
-    ("g", "mg"): 1000,
-    ("mg", "g"): 1 / 1000,
-    ("µg", "mg"): 1 / 1000,
-    ("mg", "µg"): 1000,
-}
+
+NutrientNames = Literal[
+    "Calories", "Proteins", "Total Fats", "Saturated Fats", "Trans Fats",
+    "Polyunsaturated Fats", "Omega-3 Fatty Acids", "Omega-6 Fatty Acids",
+    "Carbohydrates", "Sugars", "Fibers", "Iron", "Calcium",
+    "Vitamin C", "Vitamin A", "Vitamin D", "Vitamin E", "Vitamin B12",
+    "Magnesium", "Phosphorus", "Potassium", "Sodium", "Cholesterol"
+]
+
+
 class Label(BaseModel):
     # dish_name: str
     allergen_labels: List[str]
@@ -42,12 +45,17 @@ class Label(BaseModel):
 
 class UnitEnum(str, Enum):
     gram = "g"
-    miligram = "mg"
-    microgram = "µg"
+    # miligram = "mg"
+    # microgram = "µg"
     milliliter = "ml"
-    teaspoon = "tsp"
-    count = "count"
-    tablespoon = "tbsp"
+    # liter = "l"
+    # teaspoon = "tsp"
+    # tablespoon = "tbsp"
+    # cup = "cup"
+    # ounce = "oz"
+    # kilogram = "kg"
+    # count = "count"
+    
 
 class IngredientExtractionInput(BaseModel):
     dish_name: str
@@ -73,34 +81,12 @@ class Ingredient(BaseModel):
 class IngredientExtractionOutput(BaseModel):
     dish_name: str = Field(description="Name of the food dish")
     ingredients: List[Ingredient] = Field(description="List of ingredients with optional sub-ingredients")
+    description: Optional[str] = None
+    cuisine_type: Optional[str] = None
 
 
 class NutrientField(BaseModel):
-    nutrientName: Literal[
-        "Calories",
-        "Proteins",
-        "Carbohydrates",
-        "Total Fats",
-        "Saturated Fats",
-        "Trans Fats",
-        "Polyunsaturated Fats",
-        "Omega-3 Fatty Acids",
-        "Omega-6 Fatty Acids",
-        "Sugars",
-        "Fibers",
-        "Iron",
-        "Vitamin C",
-        "Vitamin A",
-        "Vitamin D",
-        "Vitamin E",
-        "Vitamin B12",
-        "Calcium",
-        "Sodium",
-        "Magnesium",
-        "Phosphorus",
-        "Potassium"
-          
-    ]
+    nutrientName: NutrientNames
     value: float
     source: Literal[
         "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
@@ -108,71 +94,33 @@ class NutrientField(BaseModel):
     ]
     unit: str
 
+    @field_validator('unit', mode='before')
+    def normalize_unit(cls, v):
+        UNIT_ALIASES = {"ug": "µg", "mcg": "µg", "μg": "µg"}
+        return UNIT_ALIASES.get(v.lower(), v)
 
-    class Config:
-        extra = "forbid"  # Prevent accidental fields
+    @field_validator('value', mode='after')
+    def convert_units(cls, v, info):
+        unit = info.data.get('unit')
+        nutrient_name = info.data.get('nutrientName')
+        expected_unit = EXPECTED_UNITS.get(nutrient_name)
 
-@model_validator(mode="before")
-@classmethod
-def enforce_unit(cls, values):
-    name = values.get("nutrientName")
-    provided_unit = values.get("unit")
-    expected_unit = EXPECTED_UNITS.get(name)
+        CONVERSION_FACTORS = {
+            ("mg", "g"): 0.001,
+            ("g", "mg"): 1000,
+            ("µg", "mg"): 0.001,
+            ("mg", "µg"): 1000
+        }
 
-    if name and expected_unit and provided_unit != expected_unit:
-        conversion = UNIT_CONVERSIONS.get((provided_unit, expected_unit))
-        if conversion:
-            values["value"] = round(values["value"] * conversion, 3)
-            values["unit"] = expected_unit
-        else:
-            values["unit"] = expected_unit  # fallback if no known conversion
-    return values
-
-
-# Define subclasses that override the unit at runtime
-class kCalField(NutrientField):
-    def __init__(self, **data):
-        data["unit"] = "kCal"
-        super().__init__(**data)
-
-class GramField(NutrientField):
-    def __init__(self, **data):
-        data["unit"] = "g"
-        super().__init__(**data)
-
-class MilligramField(NutrientField):
-    def __init__(self, **data):
-        data["unit"] = "mg"
-        super().__init__(**data)
-
-class MicrogramField(NutrientField):
-    def __init__(self, **data):
-        data["unit"] = "µg"
-        super().__init__(**data)
+        if unit != expected_unit:
+            conversion_key = (unit, expected_unit)
+            if conversion_key in CONVERSION_FACTORS:
+                factor = CONVERSION_FACTORS[conversion_key]
+                info.data['unit'] = expected_unit
+                return v * factor
+        return v
 
 
-# Macronutrients (always in grams)
-class Macronutrients(BaseModel):
-    protein: GramField
-    carbohydrates: GramField
-    fats: GramField
-
-
-# Micronutrients (specific locked units)
-class Micronutrients(BaseModel):
-    vitamin_c: MilligramField
-    vitamin_a: MicrogramField
-    iron: MilligramField
-    calcium: MilligramField
-    sodium: MilligramField
-
-
-# Full Output
-# class NutrientOutput(BaseModel):
-#     dish_name: str
-#     calories: kCalField
-#     macronutrients: Macronutrients
-#     micronutrients: Micronutrients
 
 class NutrientOutput(BaseModel):
     dish_name: str
@@ -226,4 +174,52 @@ class ExtractAndLabelAndCalculateNutrient(BaseModel):
     diet_labels: DietLabelingOutput
     nutrients: NutrientOutput
 
+
+# The folloing two classes has been added for flattening the generated ingredients from the first agent
+class SimpleIngredient(BaseModel):
+    name: str
+    amount: float
+    unit: UnitEnum
+
+class FlattenedIngredientList(BaseModel):
+    dish_name: str
+    ingredients: List[SimpleIngredient]
+
+# This is the new schema that integrates database-ready descriptions:
+class NutrientReadyIngredient(BaseModel):
+    simple_ingredient: str = Field(description="Original simple ingredient name extracted by the first agent")
+    nutrient_database_description: str = Field(description="Detailed ingredient description matching USDA or CNF database entries")
+
+class NutrientReadyIngredientsOutput(BaseModel):
+    dish_name: str = Field(description="Name of the food dish")
+    nutrient_ready_ingredients: List[NutrientReadyIngredient] = Field(description="List of ingredients matched to nutrient database descriptions")
+
+class IngredientDescriptionInput(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+    cuisine_type: Optional[str] = None
+    simple_ingredients: List[str]
+
+# These two classes are used for calculating nutrients from standard tables like CNF, USDA, FDA,...
+class NutrientMatchRequest(BaseModel):
+    description: str
+    source: str  # e.g., "USDA", "FDA", "CNF"
+    top_k: int = 1
+
+class NutrientMatchResponse(BaseModel):
+    matched_food: str
+    distance: float
+
+
+
+# The folllowing two classes are used for returning the response of the api that is used for finding ingredient match from nutrient standard tables
+class IngredientFoodMatch(BaseModel):
+    ingredient: str
+    description: str
+    matched_food_id: int
+    matched_description: str
+
+class NutrientFoodIDResponse(BaseModel):
+    dish_name: str
+    matches: List[IngredientFoodMatch]
 
