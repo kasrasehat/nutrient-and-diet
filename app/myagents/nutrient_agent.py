@@ -15,6 +15,8 @@ You are a professional nutrition analyst. Use the official source nutrient datab
 Instructions:
 - Use only the data source nutrient database as your reference.
 - Estimate the total nutrients per serving.
+- Use only these units for output: µg, mg, g, kCal.
+- Never return IU.
 - return structured output only.
 
 """,
