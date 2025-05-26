@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, model_validator, field_validator
 from enum import Enum
 from typing import List, Optional, Literal
 
@@ -97,47 +97,51 @@ class NutrientField(BaseModel):
 
     @field_validator('unit', mode='before')
     def normalize_unit(cls, v):
+        v = v.strip().lower()
         UNIT_ALIASES = {
             "ug": "µg", "mcg": "µg", "μg": "µg",
-            "iu": "IU"  
+            "mcg rae": "µg", "μg rae": "µg", "ug rae": "µg", "µg rae": "µg",
+            "iu": "IU",
+            "kcal": "kCal",
+            "g": "g", "mg": "mg", "µg": "µg"
         }
-        return UNIT_ALIASES.get(v.lower(), v)
+        return UNIT_ALIASES.get(v, v)
 
-    @field_validator('value', mode='after')
-    def convert_units(cls, v, info):
-        unit = info.data.get('unit')
-        nutrient_name = info.data.get('nutrientName')
-        expected_unit = EXPECTED_UNITS.get(nutrient_name)
-
+    @model_validator(mode='after')
+    def normalize_and_convert(self):
         CONVERSION_FACTORS = {
-            ("mg", "g"): 0.001,
-            ("g", "mg"): 1000,
-            ("µg", "mg"): 0.001,
-            ("mg", "µg"): 1000,
+            ("IU", "µg", "Vitamin D"): 0.025,
+            ("IU", "µg", "Vitamin A"): 0.3,
+            ("mg", "g", None): 0.001,
+            ("g", "mg", None): 1000,
+            ("µg", "mg", None): 0.001,
+            ("mg", "µg", None): 1000
         }
 
-        # Special handling for IU to µg
-        if unit == "IU" and expected_unit == "µg":
-            if nutrient_name == "Vitamin D":
-                # 1 IU Vitamin D = 0.025 µg
-                info.data['unit'] = "µg"
-                return v * 0.025
-            elif nutrient_name == "Vitamin A":
-                # 1 IU Vitamin A = 0.3 µg
-                info.data['unit'] = "µg"
-                return v * 0.3
+        expected_unit = EXPECTED_UNITS.get(self.nutrientName)
+        unit = self.unit
 
-        # General conversion
-        if unit != expected_unit:
-            conversion_key = (unit, expected_unit)
-            if conversion_key in CONVERSION_FACTORS:
-                factor = CONVERSION_FACTORS[conversion_key]
-                info.data['unit'] = expected_unit
-                return v * factor
+        # Allow units that already match
+        if expected_unit is None or unit == expected_unit:
+            return self
 
-        return v
+        # Try to convert
+        key = (unit, expected_unit, self.nutrientName)
+        fallback_key = (unit, expected_unit, None)
 
+        if key in CONVERSION_FACTORS:
+            self.value *= CONVERSION_FACTORS[key]
+            self.unit = expected_unit
+        elif fallback_key in CONVERSION_FACTORS:
+            self.value *= CONVERSION_FACTORS[fallback_key]
+            self.unit = expected_unit
+        else:
+            # Instead of raising an error, accept unit if it's valid in context
+            # You can also log or warn here instead
+            pass
 
+        return self
+    
 
 class NutrientOutput(BaseModel):
     dish_name: str
