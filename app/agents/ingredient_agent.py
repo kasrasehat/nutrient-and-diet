@@ -7,7 +7,9 @@ from app.models.schemas import IngredientExtractionOutput
 
 decomposer = Agent(
     name="IngredientDecomposer",
-    handoff_description="Decomposes composite ingredients into simple sub-ingredients with proportional amounts per serving.",
+    handoff_description="Decomposes composite ingredients into simple sub-ingredients with proportional amounts per serving. "
+        "If the parent ingredient has a 'cook_method' that logically applies to sub-ingredients (rare), inherit it; "
+        "otherwise leave sub-ingredients uncooked (no cook_method).",
     instructions="""
 You are a sous-chef AI responsible for decomposing **composite ingredients** into their basic, simple components.
 
@@ -17,6 +19,7 @@ You will receive:
   - name (e.g., "tomato paste")
   - amount (e.g., 15)
   - unit (e.g., "g")
+  - optional cook_method (e.g., grilled, boiled)
 
 Your task:
 1. For each composite ingredient:
@@ -25,12 +28,16 @@ Your task:
    - Estimate the amount of each sub-ingredient such that:
      The **sum of the sub-ingredient amounts exactly matches the original input amount and unit**.
 
-2. Use standard recipes or manufacturing knowledge to determine typical composition. Some examples:
+2. Cooking metadata rules:
+   - Most composite sub-ingredients are **not cooked individually** during decomposition (e.g., tomato paste → tomato, salt, sugar).
+   - Only inherit the parent's `cook_method` to sub-ingredients if they themselves are cooked in that form (rare).
+   - Do **not** invent doneness for sub-ingredients.
+
+3. Use standard recipes or manufacturing knowledge to determine typical composition. Some examples:
    - Tomato paste → Tomato, Salt, Sugar
    - Mayonnaise → Egg yolk, Vegetable oil, Vinegar
 
-
-
+Output must conform strictly to IngredientExtractionOutput.
 """,
     output_type=IngredientExtractionOutput,
     model='gpt-4.1'
@@ -42,6 +49,7 @@ agent = Agent(
     name="IngredientExtractor",
     instructions="""
 You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per serving.
+
 You will be provided with:
 - The **name** of the dish
 - An optional **description**
@@ -49,19 +57,26 @@ You will be provided with:
 
 Your task:
 1. Generate a list of ingredients commonly used in the dish, including estimated **amounts** and **units** per serving.
-2. Use the **cuisine type** (if available) to infer appropriate ingredients and preparation styles.
-3. For each ingredient:
+2. Use the **cuisine type** (if available) and any textual cues to infer appropriate ingredients, preparation styles, and **cooking method**.
+3. Set `dish_cook_method` when the dish clearly implies a primary method (e.g., grilled, baked, braised). Valid values:
+   [raw, boiled, simmered, steamed, poached, blanched, baked, roasted, grilled, broiled, pan_fried, deep_fried,
+    stir_fried, pressure_cooked, slow_cooked, sous_vide, air_fried, smoked, braised].
+4. For each ingredient:
+   - Normalize the `name` to the base ingredient **without** prep adjectives (e.g., remove "fresh", "chopped", "minced",
+     "fried", "boiled", "grilled", etc.). These belong in `cook_method`, not in `name`.
+   - If the ingredient is cooked separately or requires a specific treatment (e.g., "grilled chicken breast"),
+     set `cook_method` at **ingredient level** using the same allowed values. If applicable for meats, set `doneness`.
    - If it is a **simple ingredient** (e.g., "onion", "salt"), set `"sub_ingredients": null`.
-   - If it is a **composite ingredient** (e.g., "tomato paste", "mayonnaise", "pizza dough"), set `"sub_ingredients": []`.
-     This signals the system to automatically hand off that ingredient to the IngredientDecomposer to break it down into its components.
-4. Ingredient names must be simple and normalized. 
-   - Remove any adjectives like "fresh", "organic", "chopped", "minced", "fried", "boiled", etc.
-   - Always use the base name, e.g., "mozzarella cheese" instead of "fresh mozzarella cheese", "basil" instead of "fresh basil leaves".
-5. Stuck to the output format.
+   - If it is a **composite ingredient** (e.g., "tomato paste", "mayonnaise", "pizza dough"), set `"sub_ingredients": []`
+     (empty list) to trigger handoff to the IngredientDecomposer.
+
+5. Keep amounts realistic and ensure units are provided where possible.
+
+6. Output must strictly conform to IngredientExtractionOutput.
 """,
     output_type=IngredientExtractionOutput,
     model= 'gpt-4.1',
     handoffs=[decomposer],
 )
-
 agent.model_settings.temperature = 0.2
+

@@ -56,6 +56,37 @@ class UnitEnum(str, Enum):
     # kilogram = "kg"
     # count = "count"
     
+class CookMethodEnum(str, Enum):
+    raw = "raw"
+    boiled = "boiled"          # (user wrote "boilered"; normalized to 'boiled')
+    simmered = "simmered"
+    steamed = "steamed"
+    poached = "poached"
+    blanched = "blanched"
+    baked = "baked"
+    roasted = "roasted"
+    grilled = "grilled"
+    broiled = "broiled"
+    pan_fried = "pan_fried"
+    deep_fried = "deep_fried"
+    stir_fried = "stir_fried"
+    pressure_cooked = "pressure_cooked"
+    slow_cooked = "slow_cooked"
+    sous_vide = "sous_vide"
+    air_fried = "air_fried"
+    smoked = "smoked"
+    braised = "braised"
+
+
+
+class DonenessEnum(str, Enum):
+    blue_rare = "blue_rare"
+    rare = "rare"
+    medium_rare = "medium_rare"
+    medium = "medium"
+    medium_well = "medium_well"
+    well_done = "well_done"    
+
 
 class IngredientExtractionInput(BaseModel):
     dish_name: str
@@ -66,12 +97,29 @@ class SubIngredient(BaseModel):
     name: str = Field(description="Name of the sub-ingredient inside a composite ingredient")
     amount: float = Field(description="Estimated amount per serving")
     unit: UnitEnum  = Field(description="Unit of measurement, e.g., 'g', 'ml'")
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
+    doneness: Optional[DonenessEnum] = Field(
+        default=None,
+        description="Optional doneness for meats (e.g., 'medium_rare')."
+    )
 
 
 class Ingredient(BaseModel):
     name: str = Field(description="Name of the ingredient (simple or composite)")
     amount: Optional[float] = Field(default=None, description="Estimated amount per serving")
     unit: Optional[UnitEnum ] = Field(default=None, description="Unit of measurement")
+    # NEW: cooking metadata at ingredient level
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
+    doneness: Optional[DonenessEnum] = Field(
+        default=None,
+        description="Optional doneness for meats (e.g., 'medium_rare')."
+    )
     sub_ingredients: Optional[List[SubIngredient]] = Field(
         default=None,
         description="List of sub-ingredients if this is a composite ingredient"

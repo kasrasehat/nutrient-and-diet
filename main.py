@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse, RedirectResponse
 import openai
 import os
 from openai import OpenAI
@@ -8,6 +9,7 @@ from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_agent import nutrientagent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
 import json
+import uvicorn
 
 
 OPENAI_API_KEY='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'
@@ -56,6 +58,13 @@ async def decompose_composite_ingredients(extracted: IngredientExtractionOutput)
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Decomposer failed: {str(e)}")
+
+
+# Route to redirect root to API documentation
+@app.get("/", include_in_schema=False)
+def root():
+    return RedirectResponse("/docs")
+
 
 @app.post("/extract-ingredients", response_model=IngredientExtractionOutput)
 async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
@@ -310,3 +319,6 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)
