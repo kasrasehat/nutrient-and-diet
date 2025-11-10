@@ -140,3 +140,7 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# Project data and logs
+data/
+*.errors.log
