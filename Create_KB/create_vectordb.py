@@ -144,7 +144,8 @@ def _count_lines(path: Path) -> int:
 
 def _error_log_path(input_path: Path) -> Path:
     """Derive an error log file path next to the input file."""
-    return input_path.with_suffix(input_path.suffix + ".errors.log")
+    # Avoid with_suffix with multiple dots (invalid). Use stem + custom suffix.
+    return input_path.with_name(f"{input_path.stem}.errors.log")
 
 
 def _log_error(message: str, error_file: Path) -> None:
@@ -158,10 +159,37 @@ def _log_error(message: str, error_file: Path) -> None:
         pass
 
 
+def _collection_doc_count(vdb: Chroma, collection_name: str) -> int:
+    """Attempt to get existing document count from Chroma collection."""
+    # Prefer using the underlying chroma collection when available
+    try:
+        col = getattr(vdb, "_collection", None)
+        if col is not None and hasattr(col, "count"):
+            return int(col.count())
+    except Exception:
+        pass
+    # Fallback via client lookup
+    try:
+        client = getattr(vdb, "_client", None)
+        if client is not None and hasattr(client, "get_collection"):
+            col2 = client.get_collection(collection_name)
+            # Some versions expose count() or len(get(...))
+            if hasattr(col2, "count"):
+                return int(col2.count())
+            # Last resort (less efficient): fetch ids and count
+            if hasattr(col2, "get"):
+                got = col2.get(include=[])
+                ids = got.get("ids") or []
+                return len(ids)
+    except Exception:
+        pass
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--chunks", default="F:/my codes py/ai-services/data/complete/completed.json", help="Path to chunks JSONL (one JSON object per line).")
-    ap.add_argument("--db-dir", default="F:/my codes py/ai-services/data/vectorDBs/chromadb_init", help="Chroma persistence directory.")
+    ap.add_argument("--chunks", default="F:/my codes py/ai-services/data/complete/without_branded_food_completed.json", help="Path to chunks JSONL (one JSON object per line).")
+    ap.add_argument("--db-dir", default="F:/my codes py/ai-services/data/vectorDBs/chromadb_init_without_branded_food", help="Chroma persistence directory.")
     ap.add_argument("--collection-name", default="food_description", help="Override collection name.")
     ap.add_argument("--index-col", default="description", choices=["description"],
                     help="Which column to index. If omitted, you will be prompted.")
@@ -201,9 +229,15 @@ def main():
     )
 
     # Stream file in batches to avoid high RAM usage
-    total_docs = 0
+    total_docs = 0  # number of docs added in THIS run
     batch_num = 0
     batch_size = max(1, int(args.batch_size))
+
+    # Checkpoint: get how many docs already exist, and resume from there
+    existing_docs = _collection_doc_count(vectordb, collection_name)
+    if existing_docs > 0:
+        print(f"↩️  Resume detected: collection already has {existing_docs} docs. Will skip previously ingested docs.")
+    processed_docs = 0  # number of valid docs we've iterated over from the source so far (including skipped)
 
     def _yield_jsonl_batches(path: Path, size: int, pbar: tqdm, error_log: Path):
         batch_rows: List[Dict[str, Any]] = []
@@ -295,6 +329,33 @@ def main():
                 print(f"Batch {batch_num}: no valid documents, skipping.")
                 # Free memory
                 del batch_rows
+                gc.collect()
+                continue
+
+            # Resume logic: determine overlap with existing_docs and slice docs accordingly
+            original_len = len(docs)
+            if existing_docs > processed_docs:
+                # Entire batch already ingested
+                if existing_docs >= processed_docs + original_len:
+                    processed_docs += original_len
+                    print(f"↷ Batch {batch_num}: already ingested {original_len} docs earlier; skipping whole batch.")
+                    del batch_rows, batch_line_nums
+                    gc.collect()
+                    continue
+                # Partial overlap: skip the first (existing_docs - processed_docs) docs in this batch
+                start_offset = existing_docs - processed_docs
+                if start_offset > 0:
+                    docs = docs[start_offset:]
+                    print(f"↷ Batch {batch_num}: resuming within batch at offset {start_offset}; will add {len(docs)} of {original_len} docs.")
+                # After handling, mark this batch worth of docs as processed in the source stream
+                processed_docs += original_len
+            else:
+                # No overlap; we will process all docs from this batch
+                processed_docs += original_len
+
+            if not docs:
+                # Nothing to add after slicing (edge case)
+                del batch_rows, batch_line_nums
                 gc.collect()
                 continue
 
