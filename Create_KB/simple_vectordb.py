@@ -60,7 +60,7 @@ load_environment()
 
 class OpenAITextEmbeddings:
     """LangChain-style embeddings for text using OpenAI's text-embedding-ada-002."""
-    def __init__(self, model_name: str = "text-embedding-3-large", api_key: Optional[str] = None):
+    def __init__(self, model_name: str = "text-embedding-3-small", api_key: Optional[str] = None):
         resolved_key = self._resolve_api_key(explicit_key=api_key)
         # Mask the API key for security
         masked_key = resolved_key[:8] + "..." + resolved_key[-4:] if len(resolved_key) > 12 else resolved_key
@@ -133,10 +133,10 @@ def read_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--chunks", default="F:/my codes py/ai-services/data/complete/without_branded_food_completed.json", help="Path to chunks JSONL (one JSON object per line).")
-    ap.add_argument("--db-dir", default="F:/my codes py/ai-services/data/vectorDBs/chromadb_init_without_branded_food", help="Chroma persistence directory.")
-    ap.add_argument("--collection-name", default="food_description_without_branded_food", help="Override collection name.")
-    ap.add_argument("--index-col", default="description", choices=["description"],
+    ap.add_argument("--chunks", default="F:/my codes py/ai-services/data/complete/yield.jsonl", help="Path to chunks JSONL (one JSON object per line).")
+    ap.add_argument("--db-dir", default="F:/my codes py/ai-services/data/vectorDBs/chromadb_yield", help="Chroma persistence directory.")
+    ap.add_argument("--collection-name", default="yield", help="Override collection name.")
+    ap.add_argument("--index-col", default="Yield Description", choices=["Yield Description"],
                     help="Which column to index. If omitted, you will be prompted.")
     ap.add_argument("--openai-api-key", default=None, help="OpenAI API key override (optional)")
     args = ap.parse_args()
@@ -157,9 +157,15 @@ def main():
      # Build Documents with page_content = column we embed.
     docs: List[Document] = []
     for i, r in enumerate(rows):
-        
-        val = r.get(index_col) or ""
-        val = val.strip()
+        if index_col == "Yield Description":
+            val1 = r.get("Yield Description") or ""
+            val1 = val1.strip()
+            val2 = r.get("Preparation Method1") or ""
+            val2 = val2.strip()
+            val = val1 + ", " + val2
+        else:
+            val = r.get(index_col) or ""
+            val = val.strip()
         if not val:
             continue
         page_content = val

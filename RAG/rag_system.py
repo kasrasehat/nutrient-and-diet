@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import os
-
+import regex as re
 import numpy as np
 from PIL import Image
 from langchain_community.vectorstores import Chroma
-from langchain_openai import OpenAIEmbeddings
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores.utils import filter_complex_metadata
 
 # ---- Added imports for Monta embedder ----
@@ -17,7 +17,7 @@ import yaml  # type: ignore
 import sys as _sys
 from pathlib import Path as _Path
 import ast
-from openai import OpenAI
+from langchain_core.messages import SystemMessage, HumanMessage
 
 def parse_dicts_string(raw: str) -> list[dict]:
     """
@@ -74,6 +74,17 @@ def load_environment():
 
 # Initialize environment loading
 load_environment()
+
+
+def clean_json_string(json_string):
+    json_string = json_string.strip('`')
+    json_string = re.sub(r'<[^>]+>', '', json_string)
+    json_string = json_string.replace('\xa0', ' ')
+    json_string = re.sub(r'\s+', ' ', json_string).strip()
+    # Remove "json " prefix if it exists
+    if json_string.lower().startswith('json '):
+        json_string = json_string[5:].lstrip()
+    return json_string
 
 # ---------------- Embedding Interfaces ----------------
 
@@ -209,7 +220,158 @@ def retry_with_logging(func_name, func, *args, **kwargs):
     # This should never be reached
     raise last_error
 
-def generate_llm_answer_with_references(text_query: str, all_results: List[Any]):
+def parse_dicts_string(raw: str) -> List[Dict[str, Any]]:
+    """
+    Convert a string representing a Python/JSON-like list of dicts into a list of dicts.
+    Accepts either:
+      - a JSON array string like: '[{\"nutrient_name\": \"...\", \"value\": 0.1, \"unit\": \"g\"}]'
+      - a comma-separated dicts string like: '{\"a\":1},{\"a\":2}'
+    Returns [] if parsing fails.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return []
+    # Try strict JSON first
+    try:
+        if s[0] == "[" and s[-1] == "]":
+            arr = json.loads(s)
+            return [it for it in arr if isinstance(it, dict)]
+    except Exception:
+        pass
+    # Fallback: wrap in [] and try python literal eval safely
+    try:
+        import ast
+
+        if not s.startswith("["):
+            s = f"[{s}]"
+        val = ast.literal_eval(s)
+        if isinstance(val, list):
+            return [it for it in val if isinstance(it, dict)]
+    except Exception:
+        pass
+    return []
+
+def _safe_float_from_str(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        s = str(value).strip()
+        if not s or s.lower() in {"n/a", "na", "nan"}:
+            return None
+        # remove any non-numeric markers except . and -
+        import re as _re
+        cleaned = _re.sub(r"[^0-9.\-]+", "", s)
+        if cleaned in {"", "-", ".", "-.", ".-"}:
+            return None
+        return float(cleaned)
+    except Exception:
+        return None
+
+def _extract_yield_scalar(metadata: Dict[str, Any]) -> Optional[float]:
+    # Try common keys
+    preferred_keys = [
+        " Cooking Yield %",
+        "Cooking Yield %",
+    ]
+    for k in preferred_keys:
+        if k in metadata:
+            parsed = _safe_float_from_str(metadata.get(k))
+            if parsed is not None:
+                return max(0.0, parsed) / 100.0
+    # Fallback: any key mentioning 'yield' and '%'
+    for k, v in metadata.items():
+        lk = str(k).lower()
+        if "yield" in lk and "%" in lk:
+            parsed = _safe_float_from_str(v)
+            if parsed is not None:
+                return max(0.0, parsed) / 100.0
+    return None
+
+def _extract_retention_map(metadata: Dict[str, Any]) -> Dict[str, float]:
+    non_nutrient_hints = {
+        "code", "group", "description", "preparation", "method", "yield",
+        "release", "minimum", "maximum", "moisture", "fat", "_index_col", "_source_line"
+    }
+    retention: Dict[str, float] = {}
+    for key, value in metadata.items():
+        key_str = str(key)
+        lk = key_str.lower().strip()
+        if any(h in lk for h in non_nutrient_hints):
+            continue
+        parsed = _safe_float_from_str(value)
+        if parsed is None:
+            continue
+        # Treat values > 1 as percentage
+        if parsed > 1.0:
+            parsed = parsed / 100.0
+        # Clamp to [0, 1.5] to avoid extreme values
+        parsed = max(0.0, min(parsed, 1.5))
+        retention[key_str] = parsed
+    return retention
+
+def retention_yield_calculation(
+    vectordb_state: Dict[str, Any],
+    text_query: str,
+    food_desc: str,
+    cook_type_retrieved: str,
+    cook_type_reference: str,
+) -> tuple[Dict[str, float], float]:
+    """
+    Build a query as 'text_query + cook_type_reference', search in yield and retention DBs.
+    Return (retention_map, yield_scalar). Defaults are {} and 1.0 when not found.
+    """
+    try:
+        embedder = vectordb_state["text_embedder"]
+        yield_db: Optional[Chroma] = vectordb_state.get("yield_db")
+        retention_db: Optional[Chroma] = vectordb_state.get("retention_db")
+    except Exception:
+        return {}, 1.0
+
+    query = f"{(text_query or '').strip()}, {(cook_type_reference or '').strip()}".strip()
+    if not query:
+        return {}, 1.0
+
+    try:
+        embedding = embedder.embed_query(query)
+    except Exception as e:
+        print(f"❌ embed_query failed in retention_yield_calculation: {e}")
+        return {}, 1.0
+
+    k = int(os.getenv("RY_DEFAULT_K", 1))
+    fetch_k = int(os.getenv("RY_DEFAULT_FETCH_K", 3))
+
+    # Search yield
+    yield_scalar: float = 1.0
+    if yield_db is not None:
+        try:
+            yield_docs = _mmr_search_by_vector(yield_db, embedding, k=k, fetch_k=fetch_k)
+            if yield_docs:
+                yd = yield_docs[0]
+                ymeta = getattr(yd, "metadata", {}) or {}
+                parsed = _extract_yield_scalar(ymeta)
+                if parsed is not None and parsed > 0:
+                    yield_scalar = float(parsed)
+        except Exception as e:
+            print(f"⚠️  yield search failed: {e}")
+
+    # Search retention
+    retention_map: Dict[str, float] = {}
+    if retention_db is not None:
+        try:
+            retention_docs = _mmr_search_by_vector(retention_db, embedding, k=k, fetch_k=fetch_k)
+            if retention_docs:
+                rd = retention_docs[0]
+                rmeta = getattr(rd, "metadata", {}) or {}
+                retention_map = _extract_retention_map(rmeta)
+        except Exception as e:
+            print(f"⚠️  retention search failed: {e}")
+
+    return retention_map, yield_scalar
+
+
+def generate_llm_answer_with_references(vectordb_state, text_query: str, all_results: List[Any], weight: float = 100):
     """
     Ask an LLM to pick the best matching retrieval and infer a plausible cook_type.
 
@@ -220,47 +382,41 @@ def generate_llm_answer_with_references(text_query: str, all_results: List[Any])
     Output:
       - (idx, food_desc, cook_type) where:
            idx: integer index of the chosen retrieval (0-based, as shown to the model)
+           foof_code: chosen retrieval's food code
            food_desc: chosen retrieval's description text
            cook_type: one of the allowed cook methods
+           same: boolean indicating if the chosen retrieval needs retention&yield calculation or not
     """
     # Build compact references: index + description only
     refs = []
     for i, d in enumerate(all_results):
         md = getattr(d, "metadata", {}) or {}
         desc = md.get("description") or md.get("_index_col") or ""
+        type = md.get("data_type") or ""
+        food_code = md.get("fdc_id") or ""
         if not isinstance(desc, str):
             desc = str(desc)
-        refs.append({"idx": i, "description": desc})
+        refs.append({"idx": i, "food_code": food_code, "ingredient_name": desc, "data_type": type})
 
     # If nothing to choose from, fallback immediately
     if not refs:
         return 0, "", "raw"
 
     # System prompt with strict instructions and allowed cook types
-    system_prompt = (
-        "You are a precise culinary assistant. Given a user query and a small list of retrieved food descriptions, "
-        "select the single best matching item and infer a likely cook_method.\n"
-        "Return strict JSON only with keys: idx (integer), food_desc (string), cook_type (string).\n"
-        "Valid cook_type values:\n"
-        "[raw, boiled, simmered, steamed, poached, blanched, baked, roasted, grilled, broiled, "
-        "pan_fried, deep_fried, stir_fried, pressure_cooked, slow_cooked, sous_vide, air_fried, smoked, braised]\n"
-        "Rules:\n"
-        "- idx MUST correspond to the provided index of the chosen retrieval.\n"
-        "- food_desc MUST be exactly the description of the chosen retrieval (verbatim).\n"
-        "- If no cooking is implied, use cook_type='raw'.\n"
-        "- Do not add fields. Do not output explanations.\n"
-    )
+    system_prompt = os.getenv("RAG_SYSTEM_PROMPT", "")
 
     # User message with query and references
     # Keep it concise to avoid hitting token limits
     ref_lines = []
+    
     for r in refs:
-        ref_lines.append(f"{r['idx']}: {r['description']}")
+        ref_lines.append(f"{r['idx']}: {r['ingredient_name']}, food_code: {r['food_code']}, data_type: {r['data_type']}")
+    
     user_prompt = (
         f"Query: {text_query}\n\n"
-        "Retrievals (index: description):\n"
+        "Retrievals (index, ingredient_name, food_code, data_type):\n"
         + "\n".join(ref_lines)
-        + "\n\nReturn JSON now."
+        + "\n\n"
     )
 
     model_name = os.getenv("RAG_LLM_MODEL", "gpt-5")
@@ -272,23 +428,74 @@ def generate_llm_answer_with_references(text_query: str, all_results: List[Any])
         cook_type = _heuristic_cook_type(chosen["description"])
         return chosen["idx"], chosen["description"], cook_type
 
-    client = OpenAI(api_key=api_key)
+    # Build ChatOpenAI with model aliasing and optional GPT-5 reasoning/verbosity
+    # Accept common aliases: gpt40 -> gpt-4o, gpt4o-mini -> gpt-4o-mini, gpt5 -> gpt-5
+    chosen_model = model_name or "gpt-4o-mini"
+    alias_map = {
+        "gpt40": "gpt-4o",
+        "gpt-40": "gpt-4o",
+        "gpt4o": "gpt-4o",
+        "gpt4o-mini": "gpt-4o-mini",
+        "gpt-4o-mini": "gpt-4o-mini",
+        # gpt-5 effort aliases
+        "gpt5-low": "gpt-5",
+        "gpt5-medium": "gpt-5",
+        "gpt5-high": "gpt-5",
+        "gpt5-nano": "gpt-5-nano",
+        "gpt-5-nano": "gpt-5-nano",
+    }
+    chosen_model = alias_map.get(chosen_model, chosen_model)
+    # Only pass 'reasoning' for models that support it (e.g., gpt-5)
+    _llm_kwargs: Dict[str, Any] = {
+        "model": chosen_model,
+        "temperature": 0.1,
+        "openai_api_key": api_key,
+        "model_kwargs": {"response_format": {"type": "json_object"}},
+    }
+    if chosen_model == "gpt-5":
+        _llm_kwargs["reasoning"] = {"effort": "low"}
+    # Verbosity support for GPT-5 series (Responses/Chat endpoint extra body)
+    verbosity = (os.getenv("RAG_LLM_VERBOSITY", "") or "").lower()
+    if (chosen_model == "gpt-5") and verbosity in {"low", "medium", "high"}:
+        # LangChain's ChatOpenAI supports extra_body for request payload
+        _llm_kwargs["extra_body"] = {"text": {"verbosity": "low"}}
+
+    llm = ChatOpenAI(**_llm_kwargs)
 
     try:
-        resp = client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.2,
-            response_format={"type": "json_object"},
-        )
-        content = resp.choices[0].message.content
-        data = json.loads(content)
-        idx = int(data.get("idx", 0))
-        food_desc = data.get("food_desc", "")
-        cook_type = data.get("cook_type", "raw")
+        resp = llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_prompt),
+        ])
+        raw_content = getattr(resp, "content", "") or ""
+        
+        # Normalize possible structured content blocks to a single string
+        normalized: str = ""
+        if isinstance(raw_content, list):
+            parts: List[str] = []
+            for block in raw_content:
+                if isinstance(block, dict):
+                    # Common OpenAI content blocks: {"type": "text", "text": "..."}
+                    btype = block.get("type")
+                    if btype in ("text", "output_text") and isinstance(block.get("text"), str):
+                        parts.append(block["text"].strip())
+                elif isinstance(block, str):
+                    parts.append(block.strip())
+            normalized = "\n\n".join(p for p in parts if p)
+        else:
+            normalized = (str(raw_content) if raw_content is not None else "").strip()
+
+        if not normalized:
+            raise ValueError("empty LLM content")
+        
+        fixed_normalized = clean_json_string(normalized)
+        json_response = json.loads(fixed_normalized)
+        
+        idx = int(json_response.get("idx", 0))
+        food_code = json_response.get("food_code", "")
+        food_desc = json_response.get("ingredient_name", "")
+        data_type = json_response.get("data_type", "")
+        # cook_type = data.get("cook_type", "")
 
         # Validate outputs
         if not (0 <= idx < len(refs)):
@@ -296,19 +503,41 @@ def generate_llm_answer_with_references(text_query: str, all_results: List[Any])
             food_desc = refs[0]["description"]
         if not food_desc:
             food_desc = refs[idx]["description"]
+        
+        cook_type_retrieved = _heuristic_cook_type(food_desc)
+        cook_type_reference = _heuristic_cook_type(text_query)
+        cook_type_retrieved='raw'
+        if cook_type_retrieved == cook_type_reference or cook_type_reference == "raw":
+            retention_value = {}
+            yield_value = 1.0
+        elif cook_type_retrieved != cook_type_reference and cook_type_retrieved == "raw":
+            retention_value, yield_value = retention_yield_calculation(vectordb_state, text_query, food_desc, cook_type_retrieved, cook_type_reference)
 
-        allowed = {
-            "raw", "boiled", "simmered", "steamed", "poached", "blanched",
-            "baked", "roasted", "grilled", "broiled", "pan_fried", "deep_fried",
-            "stir_fried", "pressure_cooked", "slow_cooked", "sous_vide",
-            "air_fried", "smoked", "braised"
-        }
-        if cook_type not in allowed:
-            cook_type = _heuristic_cook_type(food_desc)
+        if len(retention_value) == 0:
+            retention_value = 1.0
+            return parse_dicts_string(all_results[idx].metadata['nutrients'])
+        
+        results = parse_dicts_string(all_results[idx].metadata['nutrients'])
+        final_results = []
+        for result in results:
+            if result['nutrient_name'].lower() in list(retention_value.keys()):
+                result['value'] = result['value'] * retention_value[result['nutrient_name'].lower()] * yield_value * weight/100
+                final_results.append(result)
+            else:
+                result['value'] = result['value'] * yield_value * weight/100
+                final_results.append(result)
 
-        return idx, food_desc, cook_type
+        return final_results
 
-    except Exception:
+    except Exception as e:
+        # Print error details for visibility, then robust fallback
+        print(f"❌ generate_llm_answer_with_references failed: {type(e).__name__}: {e}")
+        try:
+            import traceback as _tb
+            print("Traceback:")
+            print(_tb.format_exc())
+        except Exception:
+            pass
         # Robust fallback: choose first retrieval with heuristic cook_type
         chosen = refs[0]
         cook_type = _heuristic_cook_type(chosen["description"])
@@ -338,7 +567,7 @@ def _heuristic_cook_type(text: str) -> str:
         return "braised"
     return "raw"
     
-def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5):
+def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, weight: float = 100):
     """
     Run an ingredient text query against the vector DB, print matches and parsed nutrients.
 
@@ -357,7 +586,7 @@ def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5):
     )
     all_results = []
     all_results.extend(res_text_vector)
-    idx, food_desc, cook_type = generate_llm_answer_with_references(text_query, all_results)
+    idx, food_desc, cook_type = generate_llm_answer_with_references(vectordb_state, text_query, all_results, weight)
     print(all_results)
     for i in range(len(res_text_vector)):
         parsed_results = parse_dicts_string(res_text_vector[i].metadata['nutrients'])
@@ -377,7 +606,7 @@ if __name__ == "__main__":
                     help="OpenAI embeddings model to use (default: text-embedding-3-small).")
     args = ap.parse_args()
 
-    text_query = "olive oil"
+    text_query = "grilled steak"
     embedder = OpenAITextEmbeddings(model_name=args.embedding_model, api_key=args.openai_api_key)
     db_dir = "F:/my codes py/ai-services/data/vectorDBs/chromadb_init_without_branded_food"
     text_db = Chroma(
@@ -385,12 +614,31 @@ if __name__ == "__main__":
                     collection_name="food_description",
                     embedding_function=embedder,
                 )
+    
+    yield_db = Chroma(
+                        persist_directory="F:/my codes py/ai-services/data/vectorDBs/chromadb_yield",
+                        collection_name="yield",
+                        embedding_function=embedder,
+                    ) 
+
+    retention_db = Chroma(
+                    persist_directory="F:/my codes py/ai-services/data/vectorDBs/chromadb_retention",
+                    collection_name="retention",
+                    embedding_function=embedder,
+                )                
     vectordb_state = {
                 "text_embedder": embedder,
-                "text_db": text_db
+                "text_db": text_db,
+                "yield_db": yield_db,
+                "retention_db": retention_db
             }            
 
-    
-    run_query(vectordb_state, text_query)
+    run_query(vectordb_state, text_query, weight=100)
 
 
+ # allowed = {
+        #     "raw", "boiled", "simmered", "steamed", "poached", "blanched",
+        #     "baked", "roasted", "grilled", "broiled", "pan_fried", "deep_fried",
+        #     "stir_fried", "pressure_cooked", "slow_cooked", "sous_vide",
+        #     "air_fried", "smoked", "braised"
+        # }
