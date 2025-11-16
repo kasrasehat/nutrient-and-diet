@@ -455,7 +455,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
     if chosen_model == "gpt-5":
         _llm_kwargs["reasoning"] = {"effort": "low"}
     # Verbosity support for GPT-5 series (Responses/Chat endpoint extra body)
-    verbosity = (os.getenv("RAG_LLM_VERBOSITY", "") or "").lower()
+    verbosity = (os.getenv("RAG_LLM_VERBOSITY", "") or "low").lower()
     if (chosen_model == "gpt-5") and verbosity in {"low", "medium", "high"}:
         # LangChain's ChatOpenAI supports extra_body for request payload
         _llm_kwargs["extra_body"] = {"text": {"verbosity": "low"}}
@@ -506,7 +506,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
         
         cook_type_retrieved = _heuristic_cook_type(food_desc)
         cook_type_reference = _heuristic_cook_type(text_query)
-        cook_type_retrieved='raw'
+        # cook_type_retrieved='raw'
         if cook_type_retrieved == cook_type_reference or cook_type_reference == "raw":
             retention_value = {}
             yield_value = 1.0
@@ -586,55 +586,88 @@ def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, wei
     )
     all_results = []
     all_results.extend(res_text_vector)
-    idx, food_desc, cook_type = generate_llm_answer_with_references(vectordb_state, text_query, all_results, weight)
-    print(all_results)
-    for i in range(len(res_text_vector)):
-        parsed_results = parse_dicts_string(res_text_vector[i].metadata['nutrients'])
-        print(res_text_vector[i].metadata['description'])
-        for nut in parsed_results:
-            if nut['value'] != 0.0:
-                print(f"nutrient: {nut['nutrient_name']}, value: {nut['value']}, unit: {nut['unit']}")
-        print("+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-    return res_text_vector
+    nutrient_results = generate_llm_answer_with_references(vectordb_state, text_query, all_results, weight)
+    return nutrient_results
+
+
+# -------- Public API for programmatic use --------
+_CACHED_STATE = None
+
+def get_vectordb_state() -> Dict[str, Any]:
+    """
+    Create or reuse a cached vectordb_state containing:
+      - text_embedder
+      - text_db
+      - yield_db
+      - retention_db
+
+    Environment variables (optional):
+      - OPENAI_API_KEY
+      - TEXT_DB_DIR
+      - YIELD_DB_DIR
+      - RETENTION_DB_DIR
+      - RAG_EMBEDDING_MODEL (fallback for embedding_model)
+    """
+    global _CACHED_STATE
+    if _CACHED_STATE is not None:
+        return _CACHED_STATE
+
+    model = os.getenv("RAG_EMBEDDING_MODEL", "text-embedding-3-small")
+    embedder = OpenAITextEmbeddings(model_name=model, api_key=os.getenv("OPENAI_API_KEY"))
+
+    # Resolve directories (env → defaults)
+    base_dir = Path(__file__).resolve().parents[1]  # project root
+    default_text_dir = base_dir / "data" / "vectorDBs" / "chromadb_init_without_branded_food"
+    default_yield_dir = base_dir / "data" / "vectorDBs" / "chromadb_yield"
+    default_retention_dir = base_dir / "data" / "vectorDBs" / "chromadb_retention"
+
+    text_dir = Path(os.getenv("TEXT_DB_DIR", str(default_text_dir)))
+    yield_dir = Path(os.getenv("YIELD_DB_DIR", str(default_yield_dir)))
+    retention_dir = Path(os.getenv("RETENTION_DB_DIR", str(default_retention_dir)))
+
+    text_db = Chroma(
+        persist_directory=str(text_dir),
+        collection_name="food_description",
+        embedding_function=embedder,
+    )
+    yield_db = Chroma(
+        persist_directory=str(yield_dir),
+        collection_name="yield",
+        embedding_function=embedder,
+    )
+    retention_db = Chroma(
+        persist_directory=str(retention_dir),
+        collection_name="retention",
+        embedding_function=embedder,
+    )
+
+    _CACHED_STATE = {
+        "text_embedder": embedder,
+        "text_db": text_db,
+        "yield_db": yield_db,
+        "retention_db": retention_db,
+    }
+    return _CACHED_STATE
+
+
+def query_ingredient_nutrients(
+    ingredient_description: str,
+    weight_grams: float = 100.0,
+) -> List[Dict[str, Any]]:
+    """
+    High-level function to query nutrients for a single ingredient description.
+    Returns a list of dicts with keys: nutrient_name, value, unit.
+    """
+    state = get_vectordb_state()
+    results = run_query(state, ingredient_description, weight=float(weight_grams))
+    return results
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--openai-api-key", default=None, help="OpenAI API key override (optional)")
-    ap.add_argument("--embedding-model", default="text-embedding-3-small",
-                    choices=["text-embedding-3-small", "text-embedding-3-large"],
-                    help="OpenAI embeddings model to use (default: text-embedding-3-small).")
-    args = ap.parse_args()
 
     text_query = "grilled steak"
-    embedder = OpenAITextEmbeddings(model_name=args.embedding_model, api_key=args.openai_api_key)
-    db_dir = "F:/my codes py/ai-services/data/vectorDBs/chromadb_init_without_branded_food"
-    text_db = Chroma(
-                    persist_directory=db_dir,
-                    collection_name="food_description",
-                    embedding_function=embedder,
-                )
-    
-    yield_db = Chroma(
-                        persist_directory="F:/my codes py/ai-services/data/vectorDBs/chromadb_yield",
-                        collection_name="yield",
-                        embedding_function=embedder,
-                    ) 
-
-    retention_db = Chroma(
-                    persist_directory="F:/my codes py/ai-services/data/vectorDBs/chromadb_retention",
-                    collection_name="retention",
-                    embedding_function=embedder,
-                )                
-    vectordb_state = {
-                "text_embedder": embedder,
-                "text_db": text_db,
-                "yield_db": yield_db,
-                "retention_db": retention_db
-            }            
-
-    run_query(vectordb_state, text_query, weight=100)
-
+    results = query_ingredient_nutrients(text_query, weight_grams=100)
+    print(results)
 
  # allowed = {
         #     "raw", "boiled", "simmered", "steamed", "poached", "blanched",
