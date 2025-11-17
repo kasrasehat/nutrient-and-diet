@@ -19,6 +19,26 @@ from pathlib import Path as _Path
 import ast
 from langchain_core.messages import SystemMessage, HumanMessage
 
+# Special fixes where normalized main-name differs from retention key
+SPECIAL_ALIASES = {
+    "vitamin_a_rae": "vitamin_a_re",  # USDA name vs your retention key
+    "vitamin_b_6": "vitamin_b6",      # dash vs no dash
+}
+
+def normalize_nutrient_name(name: str) -> str:
+    """
+    Normalize nutrient names from 'main' so they line up with
+    retention_value.keys() like 'calcium_ca', 'vitamin_c_total_ascorbic_acid', etc.
+    """
+    s = name.lower()
+    # Replace non-alphanumerics with underscore
+    s = re.sub(r'[^a-z0-9]+', '_', s)
+    # Collapse multiple underscores and trim
+    s = re.sub(r'_+', '_', s).strip('_')
+    # Apply manual aliases (RAE vs RE, B-6 vs B6, etc.)
+    s = SPECIAL_ALIASES.get(s, s)
+    return s
+
 def parse_dicts_string(raw: str) -> list[dict]:
     """
     Convert a string of comma-separated Python dict literals into a list of dicts.
@@ -506,7 +526,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
         
         cook_type_retrieved = _heuristic_cook_type(food_desc)
         cook_type_reference = _heuristic_cook_type(text_query)
-        # cook_type_retrieved='raw'
+        cook_type_retrieved='raw'
         if cook_type_retrieved == cook_type_reference or cook_type_reference == "raw":
             retention_value = {}
             yield_value = 1.0
@@ -519,13 +539,17 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
         
         results = parse_dicts_string(all_results[idx].metadata['nutrients'])
         final_results = []
+        # Retention keys (snake_case) like 'calcium_ca', 'vitamin_c_total_ascorbic_acid', ...
+        retention_keys = set(retention_value.keys())
         for result in results:
-            if result['nutrient_name'].lower() in list(retention_value.keys()):
-                result['value'] = result['value'] * retention_value[result['nutrient_name'].lower()] * yield_value * weight/100
-                final_results.append(result)
+            normalized_name = normalize_nutrient_name(result["nutrient_name"])
+            if normalized_name in retention_keys:
+                factor = retention_value[normalized_name]
+                result["value"] = result["value"] * factor * yield_value * weight / 100.0
             else:
-                result['value'] = result['value'] * yield_value * weight/100
-                final_results.append(result)
+                result["value"] = result["value"] * yield_value * weight / 100.0
+
+            final_results.append(result)
 
         return final_results
 
@@ -616,7 +640,8 @@ def get_vectordb_state() -> Dict[str, Any]:
     embedder = OpenAITextEmbeddings(model_name=model, api_key=os.getenv("OPENAI_API_KEY"))
 
     # Resolve directories (env → defaults)
-    base_dir = Path(__file__).resolve().parents[1]  # project root
+    base_dir = Path(os.getenv("CHROMA_DB_DIR", "/data/chroma"))
+    # base_dir = Path(__file__).resolve().parents[1]  # project root
     default_text_dir = base_dir / "data" / "vectorDBs" / "chromadb_init_without_branded_food"
     default_yield_dir = base_dir / "data" / "vectorDBs" / "chromadb_yield"
     default_retention_dir = base_dir / "data" / "vectorDBs" / "chromadb_retention"
