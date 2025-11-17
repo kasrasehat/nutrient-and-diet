@@ -6,14 +6,13 @@ from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
 from app.models.schemas import IngredientExtractionInput, IngredientExtractionOutput, NutrientOutput, NutrientCalculationInput, IngredientNutrientRequest, FoodLabelingInput, AllergenLabelingOutput, DietLabelingOutput, ExtractAndCalculateNutrient, ExtractAndLabel, ExtractAndLabelAndCalculateNutrient
 from app.agents.ingredient_agent import agent, decomposer
-from app.agents.nutrient_agent import nutrientagent
+from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
 import json
 import uvicorn
 
 
-OPENAI_API_KEY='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'
-os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
+OPENAI_API_KEY=os.getenv("OPENAI_API_KEY")
 from agents import set_tracing_export_api_key
 set_tracing_export_api_key(OPENAI_API_KEY)
 
@@ -123,7 +122,7 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
 async def calculate_nutrients(input_data: NutrientCalculationInput):
     try:
         result = await Runner.run(
-            nutrientagent,
+            nutrient_calc_agent,
             input=input_data.model_dump_json()  
         )
         # Step 2: Validate the agent's output against the expected model
@@ -250,7 +249,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         )
 
         step3 = await Runner.run(
-            nutrientagent,
+            nutrient_calc_agent,
             input=nutrient_input.model_dump_json()
         )
 
@@ -299,7 +298,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
         )
 
         step4 = await Runner.run(
-            nutrientagent,
+            nutrient_calc_agent,
             input=nutrient_input.model_dump_json()
         )
         nutrients = NutrientOutput.model_validate(step4.final_output)
