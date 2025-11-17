@@ -106,6 +106,37 @@ def clean_json_string(json_string):
         json_string = json_string[5:].lstrip()
     return json_string
 
+# ---------------- Config Loader ----------------
+def load_rag_config() -> Dict[str, Any]:
+    """
+    Load YAML config for RAG. Search order:
+      1) RAG_CONFIG_PATH env var (file path)
+      2) ./RAG/rag_config.yaml
+      3) ./rag_config.yaml
+    Returns {} if none found or invalid.
+    """
+    candidates: List[Path] = []
+    env_path = Path(__file__).parent / "RAG" / "rag_config.yaml"
+    
+    if env_path:
+        candidates.append(Path(env_path))
+    script_dir = Path(__file__).parent
+    candidates.append(script_dir / "rag_config.yaml")
+    candidates.append(Path.cwd() / "rag_config.yaml")
+
+    for p in candidates:
+        try:
+            if p.exists():
+                with p.open("r", encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+                    if isinstance(data, dict):
+                        print(f"✓ Loaded RAG config from: {p}")
+                        return data
+        except Exception as e:
+            print(f"⚠️  Failed to load config from {p}: {e}")
+    print("⚠️  No RAG config file found; using defaults and environment fallbacks.")
+    return {}
+
 # ---------------- Embedding Interfaces ----------------
 
 class OpenAITextEmbeddings:
@@ -422,8 +453,11 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
     if not refs:
         return 0, "", "raw"
 
-    # System prompt with strict instructions and allowed cook types
-    system_prompt = os.getenv("RAG_SYSTEM_PROMPT", "")
+    # System prompt from config (preferred), then env, then a safe default
+    cfg = load_rag_config()
+    system_prompt = (cfg.get("system_prompt") or "").strip()
+        
+    
 
     # User message with query and references
     # Keep it concise to avoid hitting token limits
@@ -439,7 +473,8 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
         + "\n\n"
     )
 
-    model_name = os.getenv("RAG_LLM_MODEL", "gpt-5")
+    # Prefer model from config, then env, then safe default
+    model_name = (cfg.get("rag_llm_model") or "gpt-4o-mini")
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
 
     # If no API key, choose a robust fallback: pick the first retrieval and simple cook_type heuristic
@@ -526,7 +561,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
         
         cook_type_retrieved = _heuristic_cook_type(food_desc)
         cook_type_reference = _heuristic_cook_type(text_query)
-        cook_type_retrieved='raw'
+        
         if cook_type_retrieved == cook_type_reference or cook_type_reference == "raw":
             retention_value = {}
             yield_value = 1.0
