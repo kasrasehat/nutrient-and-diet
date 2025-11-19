@@ -48,7 +48,7 @@ decomposer.model_settings.temperature=0.2
 agent = Agent(
     name="IngredientExtractor",
     instructions="""
-You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per serving.
+You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100g**.
 
 You will be provided with:
 - The **name** of the dish
@@ -78,5 +78,5 @@ Your task:
     model= 'gpt-4.1',
     handoffs=[decomposer],
 )
-agent.model_settings.temperature = 0.2
+agent.model_settings.temperature = 0.1
 

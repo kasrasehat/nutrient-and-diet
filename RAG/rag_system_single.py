@@ -1,0 +1,792 @@
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+import os
+import regex as re
+import numpy as np
+from PIL import Image
+from langchain_community.vectorstores import Chroma
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_community.vectorstores.utils import filter_complex_metadata
+from langchain_community.retrievers.bm25 import BM25Retriever
+
+# ---- Added imports for Monta embedder ----
+from typing import Optional
+import yaml  # type: ignore
+import sys as _sys
+from pathlib import Path as _Path
+import ast
+from langchain_core.messages import SystemMessage, HumanMessage
+
+# Special fixes where normalized main-name differs from retention key
+SPECIAL_ALIASES = {
+    "vitamin_a_rae": "vitamin_a_re",  # USDA name vs your retention key
+    "vitamin_b_6": "vitamin_b6",      # dash vs no dash
+}
+
+def normalize_nutrient_name(name: str) -> str:
+    """
+    Normalize nutrient names from 'main' so they line up with
+    retention_value.keys() like 'calcium_ca', 'vitamin_c_total_ascorbic_acid', etc.
+    """
+    s = name.lower()
+    # Replace non-alphanumerics with underscore
+    s = re.sub(r'[^a-z0-9]+', '_', s)
+    # Collapse multiple underscores and trim
+    s = re.sub(r'_+', '_', s).strip('_')
+    # Apply manual aliases (RAE vs RE, B-6 vs B6, etc.)
+    s = SPECIAL_ALIASES.get(s, s)
+    return s
+
+def parse_dicts_string(raw: str) -> list[dict]:
+    """
+    Convert a string of comma-separated Python dict literals into a list of dicts.
+    Works whether the input is already a list literal or just dicts separated by commas.
+    """
+    s = raw.strip()
+    if not s:
+        return []
+    if not s.startswith('['):
+        s = f'[{s}]'  # make it a list literal
+    return ast.literal_eval(s)
+
+# Load environment variables from .env file
+def load_environment():
+    """Load environment variables with robust path resolution."""
+    script_dir = Path(__file__).parent
+
+    # Possible .env file locations (in order of preference)
+    possible_env_paths = [
+        script_dir.parent / ".env",  # Parent directory (main project)
+        script_dir / ".env",         # Same directory as script
+        Path.cwd() / ".env",         # Current working directory
+    ]
+
+    env_loaded = False
+    try:
+        from dotenv import load_dotenv as _load
+    except Exception:
+        _load = None
+
+    for env_path in possible_env_paths:
+        if env_path.exists() and _load is not None:
+            try:
+                result = _load(env_path, override=True)
+                if result:
+                    print(f"✓ Loaded .env from: {env_path}")
+                    env_loaded = True
+                    break
+                else:
+                    print(f"⚠️  .env file found at {env_path} but no variables loaded")
+            except Exception as e:
+                print(f"⚠️  Error loading .env from {env_path}: {e}")
+        else:
+            print(f"🐛 DEBUG: .env not found at: {env_path}")
+
+    if not env_loaded:
+        print("⚠️  No .env file found. Please ensure .env exists with required variables")
+        print("   Expected locations:")
+        for path in possible_env_paths:
+            print(f"   - {path}")
+
+    return env_loaded
+
+# Initialize environment loading
+load_environment()
+
+
+def clean_json_string(json_string):
+    json_string = json_string.strip('`')
+    json_string = re.sub(r'<[^>]+>', '', json_string)
+    json_string = json_string.replace('\xa0', ' ')
+    json_string = re.sub(r'\s+', ' ', json_string).strip()
+    # Remove "json " prefix if it exists
+    if json_string.lower().startswith('json '):
+        json_string = json_string[5:].lstrip()
+    return json_string
+
+# ---------------- Config Loader ----------------
+def load_rag_config() -> Dict[str, Any]:
+    """
+    Load YAML config for RAG. Search order:
+      1) RAG_CONFIG_PATH env var (file path)
+      2) ./RAG/rag_config.yaml
+      3) ./rag_config.yaml
+    Returns {} if none found or invalid.
+    """
+    candidates: List[Path] = []
+    env_path = Path(__file__).parent / "RAG" / "rag_config.yaml"
+    
+    if env_path:
+        candidates.append(Path(env_path))
+    script_dir = Path(__file__).parent
+    candidates.append(script_dir / "rag_config.yaml")
+    candidates.append(Path.cwd() / "rag_config.yaml")
+
+    for p in candidates:
+        try:
+            if p.exists():
+                with p.open("r", encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+                    if isinstance(data, dict):
+                        print(f"✓ Loaded RAG config from: {p}")
+                        return data
+        except Exception as e:
+            print(f"⚠️  Failed to load config from {p}: {e}")
+    print("⚠️  No RAG config file found; using defaults and environment fallbacks.")
+    return {}
+
+# ---------------- Embedding Interfaces ----------------
+
+class OpenAITextEmbeddings:
+    """LangChain-style embeddings for text using OpenAI's text-embedding-ada-002."""
+    def __init__(self, model_name: str = "text-embedding-3-small", api_key: Optional[str] = None):
+        resolved_key = self._resolve_api_key(explicit_key=api_key)
+        # Mask the API key for security
+        masked_key = resolved_key[:8] + "..." + resolved_key[-4:] if len(resolved_key) > 12 else resolved_key
+        print(f"✓ OpenAI client initialized with key: {masked_key}")
+        self.embeddings = OpenAIEmbeddings(
+            model=model_name,
+            openai_api_key=resolved_key
+        )
+
+    @staticmethod
+    def _resolve_api_key(explicit_key: Optional[str] = None) -> str:
+        """Resolve OpenAI API key from explicit arg, env vars, or a misformatted .env line.
+
+        Handles cases where .env accidentally splits the key across multiple lines.
+        """
+        if explicit_key and explicit_key.strip():
+            return explicit_key.strip().strip('"').strip("'")
+
+        env_key = os.getenv("OPENAI_API_KEY")
+        if env_key and env_key.strip():
+            return env_key.strip().strip('"').strip("'")
+
+        # Fallback: try to recover key from a broken .env by concatenating following lines
+        try:
+            candidate_paths = [
+                Path.cwd() / ".env",
+                Path(__file__).parent / ".env",
+                Path(__file__).parent.parent / ".env",
+            ]
+            for p in candidate_paths:
+                if p.exists():
+                    with p.open("r", encoding="utf-8") as f:
+                        lines = [ln.rstrip("\n") for ln in f]
+                    for i, ln in enumerate(lines):
+                        if ln.startswith("OPENAI_API_KEY="):
+                            value = ln.split("=", 1)[1].strip()
+                            # concatenate subsequent lines that don't contain another KEY=
+                            j = i + 1
+                            while j < len(lines) and ("=" not in lines[j] or lines[j].startswith("#") or not lines[j].strip()):
+                                if lines[j].strip() and not lines[j].lstrip().startswith("#"):
+                                    value += lines[j].strip()
+                                j += 1
+                            value = value.strip().strip('"').strip("'")
+                            if value:
+                                return value
+        except Exception:
+            pass
+
+        raise ValueError("OPENAI_API_KEY environment variable is not set. Set it in .env (single line) or pass --openai-api-key.")
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return self.embeddings.embed_documents(texts)
+
+    def embed_query(self, text: str) -> List[float]:
+        return self.embeddings.embed_query(text)
+
+def find_similar_text_by_vector_via_state(state_db: Chroma, text_query_embedding: List[float], k: int, fetch_k: np.int_):
+    return _mmr_search_by_vector(state_db, text_query_embedding, k, fetch_k)
+
+def find_similar_text_via_bm25(state_db: Chroma, text_query: str, k: int = 2):
+    """
+    Use BM25 algorithm to find exact word matches in text chunks.
+    BM25 is excellent for keyword-based search and exact word matching.
+    """
+    try:
+        # Get all documents from the vector store
+        docs = state_db.get()['documents']
+        metadatas = state_db.get()['metadatas']
+
+        if not docs:
+            print("⚠️ No documents found in the database for BM25 search")
+            return []
+
+        # Create BM25 retriever from documents
+        bm25_retriever = BM25Retriever.from_texts(
+            texts=docs,
+            metadatas=metadatas
+        )
+
+        bm25_retriever.k = k  # <-- important: set retriever's internal k
+
+        # Search for the query
+        t = text_query.split(',')[1].strip()
+        bm25_docs = bm25_retriever.invoke(t)
+        # Convert to the same format as vector search results
+        results = []
+        for doc in bm25_docs:
+            # Create a similarity score (BM25 doesn't provide scores in the same way)
+            # We'll use a default score since BM25 ranks by relevance
+            # Create a document object similar to vector search results
+            # dummy_doc = type("BM25Doc", (), {
+            #     "metadata": doc.metadata,
+            #     "page_content": doc.page_content
+            # })
+            results.append(doc)
+
+        print(f"✅ BM25 search found {len(results)} relevant chunks for query: '{text_query}'")
+        return results
+
+    except Exception as e:
+        print(f"❌ BM25 search failed: {type(e).__name__}: {str(e)}")
+        return []
+
+
+def _mmr_search_by_vector(
+    vectordb: Chroma,
+    embedding: List[float],
+    k: int,
+    fetch_k: int,
+):
+    """MMR search using a precomputed embedding vector for efficiency."""
+    docs = vectordb.max_marginal_relevance_search_by_vector(embedding, k=k, fetch_k=fetch_k)
+    return list(docs)
+
+
+ # Helper function for retry logic with comprehensive error logging
+def retry_with_logging(func_name, func, *args, **kwargs):
+    max_retries = 3
+    last_error = None
+    last_error_context = {}
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(f"🐛 DEBUG: {func_name} - Attempt {attempt}/{max_retries}")
+            if args:
+                print(f"   Args: {[str(arg)[:100] + '...' if len(str(arg)) > 100 else str(arg) for arg in args]}")
+            if kwargs:
+                print(f"   Kwargs: {kwargs}")
+
+            result = func(*args, **kwargs)
+            print(f"✅ DEBUG: {func_name} - Attempt {attempt} succeeded")
+            return result
+
+        except Exception as e:
+            error_type = type(e).__name__
+            error_context = {
+                "error_type": error_type,
+                "error_message": str(e),
+                "attempt": attempt,
+                "function": func_name,
+                "args_count": len(args),
+                "kwargs_keys": list(kwargs.keys()) if kwargs else [],
+                "traceback": __import__('traceback').format_exc()
+            }
+            last_error_context = error_context
+            last_error = e
+
+            print(f"\n❌ {func_name} - ATTEMPT {attempt} FAILED")
+            print(f"   Error Type: {error_context['error_type']}")
+            print(f"   Error Message: {error_context['error_message']}")
+            print(f"   Function: {error_context['function']}")
+            print(f"   Args Count: {error_context['args_count']}")
+            print(f"   Kwargs Keys: {error_context['kwargs_keys']}")
+            print(f"   Full Traceback:")
+            traceback_lines = error_context['traceback'].split('\n')
+            for line in traceback_lines:
+                print(f"     {line}")
+
+            if attempt == max_retries:
+                print(f"🚫 {func_name} - MAX RETRIES EXCEEDED after {max_retries} attempts")
+                print(f"   Final Error Summary:")
+                print(f"     Type: {error_type}")
+                print(f"     Message: {str(e)}")
+                print(f"     Function: {func_name}")
+                raise e  # Re-raise the last error
+            else:
+                print(f"🔄 {func_name} - RETRYING: Attempt {attempt + 1} in 2 seconds...")
+                import time
+                time.sleep(2)
+                continue
+
+    # This should never be reached
+    raise last_error
+
+def parse_dicts_string(raw: str) -> List[Dict[str, Any]]:
+    """
+    Convert a string representing a Python/JSON-like list of dicts into a list of dicts.
+    Accepts either:
+      - a JSON array string like: '[{\"nutrient_name\": \"...\", \"value\": 0.1, \"unit\": \"g\"}]'
+      - a comma-separated dicts string like: '{\"a\":1},{\"a\":2}'
+    Returns [] if parsing fails.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return []
+    # Try strict JSON first
+    try:
+        if s[0] == "[" and s[-1] == "]":
+            arr = json.loads(s)
+            return [it for it in arr if isinstance(it, dict)]
+    except Exception:
+        pass
+    # Fallback: wrap in [] and try python literal eval safely
+    try:
+        import ast
+
+        if not s.startswith("["):
+            s = f"[{s}]"
+        val = ast.literal_eval(s)
+        if isinstance(val, list):
+            return [it for it in val if isinstance(it, dict)]
+    except Exception:
+        pass
+    return []
+
+def _safe_float_from_str(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        s = str(value).strip()
+        if not s or s.lower() in {"n/a", "na", "nan"}:
+            return None
+        # remove any non-numeric markers except . and -
+        import re as _re
+        cleaned = _re.sub(r"[^0-9.\-]+", "", s)
+        if cleaned in {"", "-", ".", "-.", ".-"}:
+            return None
+        return float(cleaned)
+    except Exception:
+        return None
+
+def _extract_yield_scalar(metadata: Dict[str, Any]) -> Optional[float]:
+    # Try common keys
+    preferred_keys = [
+        " Cooking Yield %",
+        "Cooking Yield %",
+    ]
+    for k in preferred_keys:
+        if k in metadata:
+            parsed = _safe_float_from_str(metadata.get(k))
+            if parsed is not None:
+                return max(0.0, parsed) / 100.0
+    # Fallback: any key mentioning 'yield' and '%'
+    for k, v in metadata.items():
+        lk = str(k).lower()
+        if "yield" in lk and "%" in lk:
+            parsed = _safe_float_from_str(v)
+            if parsed is not None:
+                return max(0.0, parsed) / 100.0
+    return None
+
+def _extract_retention_map(metadata: Dict[str, Any]) -> Dict[str, float]:
+    non_nutrient_hints = {
+        "code", "group", "description", "preparation", "method", "yield",
+        "release", "minimum", "maximum", "moisture", "fat", "_index_col", "_source_line"
+    }
+    retention: Dict[str, float] = {}
+    for key, value in metadata.items():
+        key_str = str(key)
+        lk = key_str.lower().strip()
+        if any(h in lk for h in non_nutrient_hints):
+            continue
+        parsed = _safe_float_from_str(value)
+        if parsed is None:
+            continue
+        # Treat values > 1 as percentage
+        if parsed > 1.0:
+            parsed = parsed / 100.0
+        # Clamp to [0, 1.5] to avoid extreme values
+        parsed = max(0.0, min(parsed, 1.5))
+        retention[key_str] = parsed
+    return retention
+
+def retention_yield_calculation(
+    vectordb_state: Dict[str, Any],
+    text_query: str,
+    food_desc: str,
+    cook_type_retrieved: str,
+    cook_type_reference: str,
+) -> tuple[Dict[str, float], float]:
+    """
+    Build a query as 'text_query + cook_type_reference', search in yield and retention DBs.
+    Return (retention_map, yield_scalar). Defaults are {} and 1.0 when not found.
+    """
+    try:
+        embedder = vectordb_state["text_embedder"]
+        yield_db: Optional[Chroma] = vectordb_state.get("yield_db")
+        retention_db: Optional[Chroma] = vectordb_state.get("retention_db")
+    except Exception:
+        return {}, 1.0
+
+    query = f"{(text_query or '').strip()}, {(cook_type_reference or '').strip()}".strip()
+    if not query:
+        return {}, 1.0
+
+    try:
+        embedding = embedder.embed_query(query)
+    except Exception as e:
+        print(f"❌ embed_query failed in retention_yield_calculation: {e}")
+        return {}, 1.0
+
+    k = int(os.getenv("RY_DEFAULT_K", 1))
+    fetch_k = int(os.getenv("RY_DEFAULT_FETCH_K", 3))
+
+    # Search yield
+    yield_scalar: float = 1.0
+    if yield_db is not None:
+        try:
+            yield_docs = _mmr_search_by_vector(yield_db, embedding, k=k, fetch_k=fetch_k)
+            if yield_docs:
+                yd = yield_docs[0]
+                ymeta = getattr(yd, "metadata", {}) or {}
+                parsed = _extract_yield_scalar(ymeta)
+                if parsed is not None and parsed > 0:
+                    yield_scalar = float(parsed)
+        except Exception as e:
+            print(f"⚠️  yield search failed: {e}")
+
+    # Search retention
+    retention_map: Dict[str, float] = {}
+    if retention_db is not None:
+        try:
+            retention_docs = _mmr_search_by_vector(retention_db, embedding, k=k, fetch_k=fetch_k)
+            if retention_docs:
+                rd = retention_docs[0]
+                rmeta = getattr(rd, "metadata", {}) or {}
+                retention_map = _extract_retention_map(rmeta)
+        except Exception as e:
+            print(f"⚠️  retention search failed: {e}")
+
+    return retention_map, yield_scalar
+
+
+def generate_llm_answer_with_references(vectordb_state, text_query: str, all_results: List[Any], weight: float = 100):
+    """
+    Ask an LLM to pick the best matching retrieval and infer a plausible cook_type.
+
+    Input:
+      - text_query: user query string (ingredient or food description)
+      - all_results: list of LangChain Document objects (from Chroma search)
+
+    Output:
+      - (idx, food_desc, cook_type) where:
+           idx: integer index of the chosen retrieval (0-based, as shown to the model)
+           foof_code: chosen retrieval's food code
+           food_desc: chosen retrieval's description text
+           cook_type: one of the allowed cook methods
+           same: boolean indicating if the chosen retrieval needs retention&yield calculation or not
+    """
+    # Build compact references: index + description only
+    refs = []
+    for i, d in enumerate(all_results):
+        md = getattr(d, "metadata", {}) or {}
+        desc = md.get("description") or md.get("_index_col") or ""
+        type = md.get("data_type") or ""
+        food_code = md.get("fdc_id") or ""
+        if not isinstance(desc, str):
+            desc = str(desc)
+        refs.append({"idx": i, "food_code": food_code, "ingredient_name": desc, "data_type": type})
+
+    # If nothing to choose from, fallback immediately
+    if not refs:
+        return 0, "", "raw"
+
+    # System prompt from config (preferred), then env, then a safe default
+    cfg = load_rag_config()
+    system_prompt = (cfg.get("system_prompt") or "").strip()
+        
+    
+
+    # User message with query and references
+    # Keep it concise to avoid hitting token limits
+    ref_lines = []
+    
+    for r in refs:
+        ref_lines.append(f"{r['idx']}: {r['ingredient_name']}, food_code: {r['food_code']}, data_type: {r['data_type']}")
+    
+    user_prompt = (
+        f"Query: {text_query}\n\n"
+        "Retrievals (index, ingredient_name, food_code, data_type):\n"
+        + "\n".join(ref_lines)
+        + "\n\n"
+    )
+
+    # Prefer model from config, then env, then safe default
+    model_name = (cfg.get("rag_llm_model") or "gpt-4o-mini")
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+
+    # If no API key, choose a robust fallback: pick the first retrieval and simple cook_type heuristic
+    if not api_key:
+        chosen = refs[0]
+        cook_type = _heuristic_cook_type(chosen["description"])
+        return chosen["idx"], chosen["description"], cook_type
+
+    # Build ChatOpenAI with model aliasing and optional GPT-5 reasoning/verbosity
+    # Accept common aliases: gpt40 -> gpt-4o, gpt4o-mini -> gpt-4o-mini, gpt5 -> gpt-5
+    chosen_model = model_name or "gpt-4o-mini"
+    alias_map = {
+        "gpt40": "gpt-4o",
+        "gpt-40": "gpt-4o",
+        "gpt4o": "gpt-4o",
+        "gpt4o-mini": "gpt-4o-mini",
+        "gpt-4o-mini": "gpt-4o-mini",
+        # gpt-5 effort aliases
+        "gpt5-low": "gpt-5",
+        "gpt5-medium": "gpt-5",
+        "gpt5-high": "gpt-5",
+        "gpt5-nano": "gpt-5-nano",
+        "gpt-5-nano": "gpt-5-nano",
+    }
+    chosen_model = alias_map.get(chosen_model, chosen_model)
+    # Only pass 'reasoning' for models that support it (e.g., gpt-5)
+    _llm_kwargs: Dict[str, Any] = {
+        "model": chosen_model,
+        "temperature": 0.1,
+        "openai_api_key": api_key,
+        "model_kwargs": {"response_format": {"type": "json_object"}},
+    }
+    if chosen_model == "gpt-5":
+        _llm_kwargs["reasoning"] = {"effort": "low"}
+    # Verbosity support for GPT-5 series (Responses/Chat endpoint extra body)
+    verbosity = (os.getenv("RAG_LLM_VERBOSITY", "") or "low").lower()
+    if (chosen_model == "gpt-5") and verbosity in {"low", "medium", "high"}:
+        # LangChain's ChatOpenAI supports extra_body for request payload
+        _llm_kwargs["extra_body"] = {"text": {"verbosity": "low"}}
+
+    llm = ChatOpenAI(**_llm_kwargs)
+
+    try:
+        resp = llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_prompt),
+        ])
+        raw_content = getattr(resp, "content", "") or ""
+        
+        # Normalize possible structured content blocks to a single string
+        normalized: str = ""
+        if isinstance(raw_content, list):
+            parts: List[str] = []
+            for block in raw_content:
+                if isinstance(block, dict):
+                    # Common OpenAI content blocks: {"type": "text", "text": "..."}
+                    btype = block.get("type")
+                    if btype in ("text", "output_text") and isinstance(block.get("text"), str):
+                        parts.append(block["text"].strip())
+                elif isinstance(block, str):
+                    parts.append(block.strip())
+            normalized = "\n\n".join(p for p in parts if p)
+        else:
+            normalized = (str(raw_content) if raw_content is not None else "").strip()
+
+        if not normalized:
+            raise ValueError("empty LLM content")
+        
+        fixed_normalized = clean_json_string(normalized)
+        json_response = json.loads(fixed_normalized)
+        
+        idx = int(json_response.get("idx", 0))
+        food_code = json_response.get("food_code", "")
+        food_desc = json_response.get("ingredient_name", "")
+        data_type = json_response.get("data_type", "")
+        # cook_type = data.get("cook_type", "")
+
+        # Validate outputs
+        if not (0 <= idx < len(refs)):
+            idx = 0
+            food_desc = refs[0]["description"]
+        if not food_desc:
+            food_desc = refs[idx]["description"]
+        
+        cook_type_retrieved = _heuristic_cook_type(food_desc)
+        cook_type_reference = _heuristic_cook_type(text_query)
+        
+        if cook_type_retrieved == cook_type_reference or cook_type_reference == "raw":
+            retention_value = {}
+            yield_value = 1.0
+        elif cook_type_retrieved != cook_type_reference and cook_type_retrieved == "raw":
+            retention_value, yield_value = retention_yield_calculation(vectordb_state, text_query, food_desc, cook_type_retrieved, cook_type_reference)
+
+        if len(retention_value) == 0:
+            retention_value = 1.0
+            return parse_dicts_string(all_results[idx].metadata['nutrients'])
+        
+        results = parse_dicts_string(all_results[idx].metadata['nutrients'])
+        final_results = []
+        # Retention keys (snake_case) like 'calcium_ca', 'vitamin_c_total_ascorbic_acid', ...
+        retention_keys = set(retention_value.keys())
+        for result in results:
+            normalized_name = normalize_nutrient_name(result["nutrient_name"])
+            if normalized_name in retention_keys:
+                factor = retention_value[normalized_name]
+                result["value"] = result["value"] * factor * yield_value * weight / 100.0
+            else:
+                result["value"] = result["value"] * yield_value * weight / 100.0
+
+            final_results.append(result)
+
+        return final_results
+
+    except Exception as e:
+        # Print error details for visibility, then robust fallback
+        print(f"❌ generate_llm_answer_with_references failed: {type(e).__name__}: {e}")
+        try:
+            import traceback as _tb
+            print("Traceback:")
+            print(_tb.format_exc())
+        except Exception:
+            pass
+        # Robust fallback: choose first retrieval with heuristic cook_type
+        chosen = refs[0]
+        cook_type = _heuristic_cook_type(chosen["description"])
+        return chosen["idx"], chosen["description"], cook_type
+
+
+def _heuristic_cook_type(text: str) -> str:
+    """Very simple heuristic to guess cook method from description text."""
+    t = (text or "").lower()
+    if any(k in t for k in ["grill", "grilled"]):
+        return "grilled"
+    if any(k in t for k in ["bake", "baked", "oven"]):
+        return "baked"
+    if any(k in t for k in ["fry", "fried", "pan-fried", "pan fried"]):
+        return "pan_fried"
+    if any(k in t for k in ["deep fried", "deep-fried"]):
+        return "deep_fried"
+    if any(k in t for k in ["boil", "boiled"]):
+        return "boiled"
+    if "steam" in t:
+        return "steamed"
+    if "smoked" in t:
+        return "smoked"
+    if "roast" in t:
+        return "roasted"
+    if "braise" in t or "braised" in t:
+        return "braised"
+    return "raw"
+    
+def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, weight: float = 100):
+    """
+    Run an ingredient text query against the vector DB, print matches and parsed nutrients.
+
+    Returns the list of retrieved documents.
+    """
+    k = int(os.getenv("TEXT_DEFAULT_K", 6))
+    fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 10))
+    text_query_embedding = vectordb_state["text_embedder"].embed_query(text_query.strip())
+    res_text_vector = retry_with_logging(
+        "find_similar_text_by_vector_via_state",
+        find_similar_text_by_vector_via_state,
+        vectordb_state["text_db"],
+        text_query_embedding,
+        k,
+        fetch_k,
+    )
+    print(f"✅ Vector-by-embedding search found {len(res_text_vector)} results")
+    all_results = []
+    all_results.extend(res_text_vector)
+    res_text_bm25 = retry_with_logging(
+                "find_similar_text_via_bm25",
+                find_similar_text_via_bm25,
+                vectordb_state["text_db"],
+                text_query.strip(),
+                2  # k parameter for number of results
+                )
+    all_results.extend(res_text_bm25)
+    nutrient_results = generate_llm_answer_with_references(vectordb_state, text_query, all_results, weight)
+    return nutrient_results
+
+
+# -------- Public API for programmatic use --------
+_CACHED_STATE = None
+
+def get_vectordb_state() -> Dict[str, Any]:
+    """
+    Create or reuse a cached vectordb_state containing:
+      - text_embedder
+      - text_db
+      - yield_db
+      - retention_db
+
+    Environment variables (optional):
+      - OPENAI_API_KEY
+      - TEXT_DB_DIR
+      - YIELD_DB_DIR
+      - RETENTION_DB_DIR
+      - RAG_EMBEDDING_MODEL (fallback for embedding_model)
+    """
+    global _CACHED_STATE
+    if _CACHED_STATE is not None:
+        return _CACHED_STATE
+
+    model = os.getenv("RAG_EMBEDDING_MODEL", "text-embedding-3-small")
+    embedder = OpenAITextEmbeddings(model_name=model, api_key=os.getenv("OPENAI_API_KEY"))
+
+    # Resolve directories (env → defaults)
+    base_dir = Path(os.getenv("CHROMA_DB_DIR", "/data/chroma"))
+    # base_dir = Path(__file__).resolve().parents[1]  # project root
+    default_text_dir = base_dir / "data" / "vectorDBs" / "chromadb_init_without_branded_food"
+    default_yield_dir = base_dir / "data" / "vectorDBs" / "chromadb_yield"
+    default_retention_dir = base_dir / "data" / "vectorDBs" / "chromadb_retention"
+
+    text_dir = Path(os.getenv("TEXT_DB_DIR", str(default_text_dir)))
+    yield_dir = Path(os.getenv("YIELD_DB_DIR", str(default_yield_dir)))
+    retention_dir = Path(os.getenv("RETENTION_DB_DIR", str(default_retention_dir)))
+
+    text_db = Chroma(
+        persist_directory=str(text_dir),
+        collection_name="food_description",
+        embedding_function=embedder,
+    )
+    yield_db = Chroma(
+        persist_directory=str(yield_dir),
+        collection_name="yield",
+        embedding_function=embedder,
+    )
+    retention_db = Chroma(
+        persist_directory=str(retention_dir),
+        collection_name="retention",
+        embedding_function=embedder,
+    )
+
+    _CACHED_STATE = {
+        "text_embedder": embedder,
+        "text_db": text_db,
+        "yield_db": yield_db,
+        "retention_db": retention_db,
+    }
+    return _CACHED_STATE
+
+
+def query_ingredient_nutrients(
+    ingredient_description: str,
+    weight_grams: float = 100.0,
+) -> List[Dict[str, Any]]:
+    """
+    High-level function to query nutrients for a single ingredient description.
+    Returns a list of dicts with keys: nutrient_name, value, unit.
+    """
+    state = get_vectordb_state()
+    results = run_query(state, ingredient_description, weight=float(weight_grams))
+    return results
+
+
+if __name__ == "__main__":
+
+    text_query = "7up"
+    results = query_ingredient_nutrients(text_query, weight_grams=100)
+    print(results)
+
+ # allowed = {
+        #     "raw", "boiled", "simmered", "steamed", "poached", "blanched",
+        #     "baked", "roasted", "grilled", "broiled", "pan_fried", "deep_fried",
+        #     "stir_fried", "pressure_cooked", "slow_cooked", "sous_vide",
+        #     "air_fried", "smoked", "braised"
+        # }

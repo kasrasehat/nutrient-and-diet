@@ -10,6 +10,7 @@ from PIL import Image
 from langchain_community.vectorstores import Chroma
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores.utils import filter_complex_metadata
+from langchain_community.retrievers.bm25 import BM25Retriever
 
 # ---- Added imports for Monta embedder ----
 from typing import Optional
@@ -200,6 +201,70 @@ class OpenAITextEmbeddings:
 
 def find_similar_text_by_vector_via_state(state_db: Chroma, text_query_embedding: List[float], k: int, fetch_k: np.int_):
     return _mmr_search_by_vector(state_db, text_query_embedding, k, fetch_k)
+
+def find_similar_text_via_bm25(state_db: Chroma, text_query: str, k: int = 2):
+    """
+    Use BM25 algorithm to find exact word matches in text chunks.
+    BM25 is excellent for keyword-based search and exact word matching.
+    """
+    try:
+        # Get all documents from the vector store
+        docs = state_db.get()['documents']
+        metadatas = state_db.get()['metadatas']
+
+        if not docs:
+            print("⚠️ No documents found in the database for BM25 search")
+            return []
+
+        # Create BM25 retriever from documents
+        bm25_retriever = BM25Retriever.from_texts(
+            texts=docs,
+            metadatas=metadatas
+        )
+
+        bm25_retriever.k = k  # <-- important: set retriever's internal k
+
+        # Search for the query
+        t = text_query
+        # Try to handle the split logic safely if it was intended for "Name, Detail" format
+        # but fallback to full query if no comma or split fails
+        if ',' in text_query:
+            parts = text_query.split(',')
+            if len(parts) > 1:
+                # Logic from original code: take the part after the first comma
+                # This might be intended for "Food Code, Description" or similar?
+                # Or "Broad Category, Specific Item"?
+                # However, if the query is just "apple", we want "apple".
+                # If query is "chicken, grilled", parts[1] is "grilled". 
+                # Searching just "grilled" is probably not what we want as primary BM25?
+                # But the original code did exactly that. 
+                # Let's keep original behavior IF it works, else fallback.
+                t = parts[1].strip()
+        
+        # If t became empty or was just whitespace, revert to full query
+        if not t:
+            t = text_query.strip()
+
+        bm25_docs = bm25_retriever.invoke(t)
+        # Convert to the same format as vector search results
+        results = []
+        for doc in bm25_docs:
+            # Create a similarity score (BM25 doesn't provide scores in the same way)
+            # We'll use a default score since BM25 ranks by relevance
+            # Create a document object similar to vector search results
+            # dummy_doc = type("BM25Doc", (), {
+            #     "metadata": doc.metadata,
+            #     "page_content": doc.page_content
+            # })
+            results.append(doc)
+
+        print(f"✅ BM25 search found {len(results)} relevant chunks for query: '{text_query}'")
+        return results
+
+    except Exception as e:
+        print(f"❌ BM25 search failed: {type(e).__name__}: {str(e)}")
+        return []
+
 
 def _mmr_search_by_vector(
     vectordb: Chroma,
@@ -422,6 +487,296 @@ def retention_yield_calculation(
     return retention_map, yield_scalar
 
 
+def retention_yield_calculation_batch(
+    vectordb_state: Dict[str, Any],
+    items_needing_calc: List[Dict[str, Any]]
+) -> Dict[int, tuple[Dict[str, float], float]]:
+    """
+    Batch version of retention_yield_calculation.
+    Input: items_needing_calc is a list of dicts with:
+        {
+            "index": int, # original query index
+            "text_query": str,
+            "food_desc": str,
+            "cook_type_retrieved": str,
+            "cook_type_reference": str
+        }
+    Returns: Dict mapping index -> (retention_map, yield_scalar)
+    """
+    if not items_needing_calc:
+        return {}
+
+    try:
+        embedder = vectordb_state["text_embedder"]
+        yield_db: Optional[Chroma] = vectordb_state.get("yield_db")
+        retention_db: Optional[Chroma] = vectordb_state.get("retention_db")
+    except Exception:
+        return {item["index"]: ({}, 1.0) for item in items_needing_calc}
+
+    # Prepare queries
+    queries = []
+    indices = []
+    for item in items_needing_calc:
+        q = f"{(item['text_query'] or '').strip()}, {(item['cook_type_reference'] or '').strip()}".strip()
+        queries.append(q if q else " ")
+        indices.append(item["index"])
+
+    if not queries:
+        return {item["index"]: ({}, 1.0) for item in items_needing_calc}
+
+    try:
+        embeddings = embedder.embed_documents(queries)
+    except Exception as e:
+        print(f"❌ embed_documents failed in retention_yield_calculation_batch: {e}")
+        return {idx: ({}, 1.0) for idx in indices}
+
+    k = int(os.getenv("RY_DEFAULT_K", 1))
+    fetch_k = int(os.getenv("RY_DEFAULT_FETCH_K", 3))
+
+    results = {}
+
+    # We have to loop for search because Chroma/LangChain doesn't support batch search with different vectors easily
+    # without using internal private methods or looping. Looping is fine for vector search latency usually.
+    # Optimization: We could look into batch_search if available in this version of Chroma/LangChain,
+    # but standard interface is usually single.
+    
+    for i, embedding in enumerate(embeddings):
+        idx = indices[i]
+        yield_scalar: float = 1.0
+        retention_map: Dict[str, float] = {}
+
+        # Search yield
+        if yield_db is not None:
+            try:
+                yield_docs = _mmr_search_by_vector(yield_db, embedding, k=k, fetch_k=fetch_k)
+                if yield_docs:
+                    yd = yield_docs[0]
+                    ymeta = getattr(yd, "metadata", {}) or {}
+                    parsed = _extract_yield_scalar(ymeta)
+                    if parsed is not None and parsed > 0:
+                        yield_scalar = float(parsed)
+            except Exception as e:
+                print(f"⚠️  yield search failed for item {idx}: {e}")
+
+        # Search retention
+        if retention_db is not None:
+            try:
+                retention_docs = _mmr_search_by_vector(retention_db, embedding, k=k, fetch_k=fetch_k)
+                if retention_docs:
+                    rd = retention_docs[0]
+                    rmeta = getattr(rd, "metadata", {}) or {}
+                    retention_map = _extract_retention_map(rmeta)
+            except Exception as e:
+                print(f"⚠️  retention search failed for item {idx}: {e}")
+        
+        results[idx] = (retention_map, yield_scalar)
+
+    return results
+
+
+def generate_llm_answer_with_references_batch(
+    vectordb_state, 
+    text_queries: List[str], 
+    all_results_list: List[List[Any]], 
+    weights: List[float]
+) -> List[List[Dict[str, Any]]]:
+    """
+    Batch version of generate_llm_answer_with_references.
+    Process multiple queries in one LLM call.
+    """
+    if not text_queries:
+        return []
+
+    # Prepare references structure
+    batch_refs = [] # List of refs for each query
+    for q_idx, results in enumerate(all_results_list):
+        refs = []
+        for i, d in enumerate(results):
+            md = getattr(d, "metadata", {}) or {}
+            desc = md.get("description") or md.get("_index_col") or ""
+            type_ = md.get("data_type") or ""
+            food_code = md.get("fdc_id") or ""
+            if not isinstance(desc, str):
+                desc = str(desc)
+            refs.append({
+                "idx": i, 
+                "food_code": food_code, 
+                "ingredient_name": desc, 
+                "data_type": type_,
+                "full_doc": d # Keep reference to doc for nutrient extraction
+            })
+        batch_refs.append(refs)
+
+    # Fallback logic if API key missing
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    
+    selections = {} # Map q_idx -> (selection_idx, food_desc, cook_type)
+
+    if not api_key:
+        # Fallback: pick first for all
+        for q_idx, refs in enumerate(batch_refs):
+            if refs:
+                chosen = refs[0]
+                cook_type = _heuristic_cook_type(chosen["ingredient_name"])
+                selections[q_idx] = (chosen["idx"], chosen["ingredient_name"], cook_type)
+            else:
+                selections[q_idx] = (0, "", "raw")
+    else:
+        # Build Batch Prompt
+        cfg = load_rag_config()
+        # We use the base system prompt directly as we are processing individual queries in batch
+        base_system_prompt = (cfg.get("system_prompt") or "").strip()
+        batch_system_prompt = base_system_prompt
+
+        # Build Message Batches
+        message_batches = []
+        
+        for q_idx, (query, refs) in enumerate(zip(text_queries, batch_refs)):
+            ref_lines = []
+            for r in refs:
+                ref_lines.append(f"{r['idx']}: {r['ingredient_name']}, food_code: {r['food_code']}, data_type: {r['data_type']}")
+            
+            user_prompt = (
+                f"Query: {query}\n\n"
+                "Retrievals (index, ingredient_name, food_code, data_type):\n"
+                + "\n".join(ref_lines)
+                + "\n\n"
+            )
+            
+            message_batches.append([
+                SystemMessage(content=batch_system_prompt),
+                HumanMessage(content=user_prompt),
+            ])
+
+        # Setup LLM
+        model_name = (cfg.get("rag_llm_model") or "gpt-4o-mini")
+        chosen_model = model_name or "gpt-4o-mini"
+        # Alias mapping (same as original)
+        alias_map = {
+            "gpt40": "gpt-4o", "gpt-40": "gpt-4o", "gpt4o": "gpt-4o",
+            "gpt4o-mini": "gpt-4o-mini", "gpt-4o-mini": "gpt-4o-mini",
+            "gpt5-low": "gpt-5", "gpt5-medium": "gpt-5", "gpt5-high": "gpt-5",
+            "gpt5-nano": "gpt-5-nano", "gpt-5-nano": "gpt-5-nano",
+        }
+        chosen_model = alias_map.get(chosen_model, chosen_model)
+        
+        _llm_kwargs = {
+            "model": chosen_model,
+            "temperature": 0.1,
+            "openai_api_key": api_key,
+            "model_kwargs": {"response_format": {"type": "json_object"}},
+        }
+        if chosen_model == "gpt-5":
+            _llm_kwargs["reasoning"] = {"effort": "low"}
+        
+        llm = ChatOpenAI(**_llm_kwargs)
+
+        try:
+            # llm.batch sends them in one go (or manages concurrency)
+            responses = llm.batch(message_batches)
+            
+            for q_idx, resp in enumerate(responses):
+                raw_content = getattr(resp, "content", "") or ""
+                normalized = clean_json_string(str(raw_content))
+                try:
+                    json_response = json.loads(normalized)
+                except Exception:
+                    json_response = {}
+                
+                # Single object expected now
+                idx = int(json_response.get("idx", 0))
+                food_desc = json_response.get("ingredient_name", "")
+                
+                # Validate
+                if 0 <= q_idx < len(batch_refs):
+                    current_refs = batch_refs[q_idx]
+                    if not (0 <= idx < len(current_refs)):
+                        idx = 0
+                        if current_refs:
+                            food_desc = current_refs[0]["ingredient_name"]
+                    if not food_desc and current_refs:
+                        food_desc = current_refs[idx]["ingredient_name"]
+                    
+                    cook_type = _heuristic_cook_type(food_desc)
+                    selections[q_idx] = (idx, food_desc, cook_type)
+
+        except Exception as e:
+            print(f"❌ generate_llm_answer_with_references_batch failed: {e}")
+            # Fallback will be handled below for missing keys in selections
+
+    # Fill missing selections with fallback
+    for q_idx in range(len(text_queries)):
+        if q_idx not in selections:
+            refs = batch_refs[q_idx]
+            if refs:
+                chosen = refs[0]
+                cook_type = _heuristic_cook_type(chosen["ingredient_name"])
+                selections[q_idx] = (chosen["idx"], chosen["ingredient_name"], cook_type)
+            else:
+                selections[q_idx] = (0, "", "raw")
+
+    # Prepare retention/yield calculation items
+    items_needing_calc = []
+    for q_idx, (query, (idx, food_desc, cook_type_retrieved)) in enumerate(zip(text_queries, [selections[i] for i in range(len(text_queries))])):
+        cook_type_reference = _heuristic_cook_type(query)
+        
+        if cook_type_retrieved != cook_type_reference and cook_type_retrieved == "raw":
+            items_needing_calc.append({
+                "index": q_idx,
+                "text_query": query,
+                "food_desc": food_desc,
+                "cook_type_retrieved": cook_type_retrieved,
+                "cook_type_reference": cook_type_reference
+            })
+
+    # Batch Calculate Retention/Yield
+    ry_results = retention_yield_calculation_batch(vectordb_state, items_needing_calc)
+
+    # Finalize Results
+    final_output = []
+    for q_idx, (query, (idx, food_desc, cook_type_retrieved)) in enumerate(zip(text_queries, [selections[i] for i in range(len(text_queries))])):
+        weight = weights[q_idx]
+        
+        # Check if we have valid refs
+        if not batch_refs[q_idx]:
+            final_output.append([])
+            continue
+
+        # Get base nutrients
+        # We stored full_doc in batch_refs
+        # But wait, selection idx is index into batch_refs[q_idx]
+        selected_ref = batch_refs[q_idx][idx]
+        doc = selected_ref["full_doc"]
+        results = parse_dicts_string(doc.metadata['nutrients'])
+        
+        # Get retention/yield factors
+        if q_idx in ry_results:
+            retention_value, yield_value = ry_results[q_idx]
+        else:
+             retention_value, yield_value = {}, 1.0
+
+        if not retention_value:
+             retention_value = {} # ensure dict
+
+        # Apply factors
+        final_results_for_query = []
+        retention_keys = set(retention_value.keys())
+        
+        for result in results:
+            normalized_name = normalize_nutrient_name(result["nutrient_name"])
+            if normalized_name in retention_keys:
+                factor = retention_value[normalized_name]
+                result["value"] = result["value"] * factor * yield_value * weight / 100.0
+            else:
+                result["value"] = result["value"] * yield_value * weight / 100.0
+
+            final_results_for_query.append(result)
+        
+        final_output.append(final_results_for_query)
+
+    return final_output
+
+
 def generate_llm_answer_with_references(vectordb_state, text_query: str, all_results: List[Any], weight: float = 100):
     """
     Ask an LLM to pick the best matching retrieval and infer a plausible cook_type.
@@ -625,6 +980,86 @@ def _heuristic_cook_type(text: str) -> str:
     if "braise" in t or "braised" in t:
         return "braised"
     return "raw"
+
+
+def run_query_batch(
+    vectordb_state, 
+    text_queries: List[str], 
+    k: int = 3, 
+    fetch_k: int = 5, 
+    weights: List[float] = None
+) -> List[List[Dict[str, Any]]]:
+    """
+    Batch version of run_query.
+    """
+    if not text_queries:
+        return []
+    
+    if weights is None:
+        weights = [100.0] * len(text_queries)
+    
+    if len(weights) != len(text_queries):
+        # adjust weights to match queries length
+        if len(weights) < len(text_queries):
+            weights.extend([100.0] * (len(text_queries) - len(weights)))
+        else:
+            weights = weights[:len(text_queries)]
+
+    k = int(os.getenv("TEXT_DEFAULT_K", 6))
+    fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 10))
+
+    # Batch Embedding
+    try:
+        text_query_embeddings = vectordb_state["text_embedder"].embed_documents([t.strip() for t in text_queries])
+    except Exception as e:
+        print(f"❌ Batch embedding failed: {e}")
+        return [[] for _ in text_queries]
+
+    all_results_list = []
+
+    # Vector Search + BM25 for each query
+    # We loop here because Chroma/LangChain doesn't support batch MMR easily
+    for i, (query, embedding) in enumerate(zip(text_queries, text_query_embeddings)):
+        query = query.strip()
+        query_results = []
+        
+        # MMR Search
+        try:
+            res_text_vector = _mmr_search_by_vector(
+                vectordb_state["text_db"],
+                embedding,
+                k,
+                fetch_k
+            )
+            query_results.extend(res_text_vector)
+            print(f"✅ vecto search found {len(res_text_vector)} relevant chunks for query: '{query}'")
+        except Exception as e:
+            print(f"⚠️ Vector search failed for '{query}': {e}")
+
+        # BM25 Search
+        try:
+            res_text_bm25 = find_similar_text_via_bm25(
+                vectordb_state["text_db"],
+                query,
+                2
+            )
+            query_results.extend(res_text_bm25)
+        except Exception as e:
+            print(f"⚠️ BM25 search failed for '{query}': {e}")
+        
+        all_results_list.append(query_results)
+
+    print(f"✅ Batch search completed for {len(text_queries)} queries")
+    # Batch LLM Selection & Calculation
+    nutrient_results_list = generate_llm_answer_with_references_batch(
+        vectordb_state, 
+        text_queries, 
+        all_results_list, 
+        weights
+    )
+    
+    return nutrient_results_list
+
     
 def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, weight: float = 100):
     """
@@ -632,8 +1067,8 @@ def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, wei
 
     Returns the list of retrieved documents.
     """
-    k = int(os.getenv("TEXT_DEFAULT_K", 3))
-    fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 5))
+    k = int(os.getenv("TEXT_DEFAULT_K", 6))
+    fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 10))
     text_query_embedding = vectordb_state["text_embedder"].embed_query(text_query.strip())
     res_text_vector = retry_with_logging(
         "find_similar_text_by_vector_via_state",
@@ -643,8 +1078,17 @@ def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, wei
         k,
         fetch_k,
     )
+    print(f"✅ Vector-by-embedding search found {len(res_text_vector)} results")
     all_results = []
     all_results.extend(res_text_vector)
+    res_text_bm25 = retry_with_logging(
+                "find_similar_text_via_bm25",
+                find_similar_text_via_bm25,
+                vectordb_state["text_db"],
+                text_query.strip(),
+                2  # k parameter for number of results
+                )
+    all_results.extend(res_text_bm25)
     nutrient_results = generate_llm_answer_with_references(vectordb_state, text_query, all_results, weight)
     return nutrient_results
 
@@ -723,11 +1167,37 @@ def query_ingredient_nutrients(
     return results
 
 
+def query_ingredient_nutrients_batch(
+    ingredient_descriptions: List[str],
+    weights_grams: List[float] = None,
+) -> List[List[Dict[str, Any]]]:
+    """
+    High-level function to query nutrients for a batch of ingredient descriptions.
+    Returns a list of lists of dicts (one list of nutrients per ingredient).
+    """
+    state = get_vectordb_state()
+    if weights_grams is None:
+        weights_grams = [100.0] * len(ingredient_descriptions)
+        
+    results = run_query_batch(state, ingredient_descriptions, weights=weights_grams)
+    return results
+
+
 if __name__ == "__main__":
 
-    text_query = "grilled steak"
-    results = query_ingredient_nutrients(text_query, weight_grams=100)
-    print(results)
+    # Example of batch usage
+    queries = ["7up", "grilled chicken breast", "apple", "قورمه سبزی"]
+    weights = [100, 200, 150]
+        
+    print(f"running batch query for: {queries}")
+    batch_results = query_ingredient_nutrients_batch(queries, weights)
+    
+    for q, res in zip(queries, batch_results):
+        print(f"--- Results for {q} ---")
+        # Print first few nutrients as sample
+        print(json.dumps(res[:5], indent=2))
+        print("...")
+
 
  # allowed = {
         #     "raw", "boiled", "simmered", "steamed", "poached", "blanched",
