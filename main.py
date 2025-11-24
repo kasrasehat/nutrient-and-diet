@@ -258,16 +258,16 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         extracted = IngredientExtractionOutput.model_validate(step1.final_output)
 
         # Step 2: Decompose any composite ingredients
-        flattened_ingredients = await decompose_composite_ingredients(extracted)
-        weight_factor = 100/sum([ing.amount for ing in flattened_ingredients.ingredients])
-        for ing in flattened_ingredients.ingredients:
+        # flattened_ingredients = await decompose_composite_ingredients(extracted)
+        weight_factor = 100/sum([ing.amount for ing in extracted.ingredients])
+        for ing in extracted.ingredients:
             ing.amount = round(ing.amount * weight_factor, 2)
 
         # Step 3: Nutrient calculation
         nutrient_input = NutrientCalculationInput(
-            dish_name=flattened_ingredients.dish_name,
+            dish_name=extracted.dish_name,
             source=request.source,
-            ingredients=flattened_ingredients.ingredients
+            ingredients=extracted.ingredients
         )
 
         step3 = await Runner.run(
@@ -278,7 +278,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         nutrients = NutrientOutput.model_validate(step3.final_output)
 
         return ExtractAndCalculateNutrient(
-            ingredients=flattened_ingredients,
+            ingredients=extracted,
             nutrients=nutrients
         )
     except Exception as e:
