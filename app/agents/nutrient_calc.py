@@ -6,6 +6,7 @@ from app.models.schemas import (
     NutrientOutput,
     NutrientField,
     NutrientNames,
+    SimpleIngredient,
 )
 from RAG.rag_system import query_ingredient_nutrients, query_ingredient_nutrients_batch
 
@@ -73,13 +74,10 @@ def _map_results_to_output(dish_name: str, raw_results: List[Dict]) -> NutrientO
         unit = str(item.get("unit", "")).strip()
         value = float(item.get("value", 0.0) or 0.0)
         key = raw_name.lower()
-        mapped = _NUTRIENT_NAME_MAP.get(key)
-        if mapped is None:
-            continue
         try:
             fields.append(
                 NutrientField(
-                    nutrientName=mapped,
+                    nutrientName=key,
                     value=value,
                     unit=unit,
                     source="USDA",
@@ -111,30 +109,31 @@ def sum_nutrients(dish_name: str, items: List[NutrientOutput]) -> NutrientOutput
         for f in (it.nutrients or []):
             name = f.nutrientName
             unit = f.unit
-            if name not in totals:
-                totals[name] = NutrientField(
+            new_name = name + "(" + unit.lower() + ")"
+            if new_name not in totals:
+                totals[new_name] = NutrientField(
                     nutrientName=name,
                     value=f.value,
                     unit=f.unit,
                     source=f.source,
                 )
-            elif name in totals and unit == totals[name].unit:
+            elif new_name in totals and unit == totals[new_name].unit:
                 # Assume same unit after validators normalize
-                totals[name].value += f.value
+                totals[new_name].value += f.value
                 
-            elif name in totals and unit != totals[name].unit:
-                print(f"Warning: Unit mismatch for {name}. {unit} != {totals[name].unit}")
+            elif new_name in totals and unit != totals[new_name].unit:
+                print(f"Warning: Unit mismatch for {new_name}. {unit} != {totals[new_name].unit}")
     
     return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values()))
 
 
 @function_tool
-def calculate_dish_nutrients(dish_name: str, ingredients: List[Dict[str, Any]]) -> NutrientOutput:
+def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]) -> NutrientOutput:
     """
     Calculate total nutrients for a dish given a list of ingredients.
     This is much faster than calculating one by one.
-    
-    Each ingredient in the list must have:
+
+    Each ingredient in the list should be a SimpleIngredient with:
     - name (str): Ingredient name (should include cooking method if known, e.g., "chicken breast, grilled")
     - amount (float): Quantity
     - unit (str): Unit (g, ml, etc.)
@@ -144,16 +143,25 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[Dict[str, Any]]) 
 
     queries = []
     weights = []
-    
+    temp_weights = []
     for ing in ingredients:
-        name = ing.get("name", "")
-        amount = float(ing.get("amount", 0.0))
-        unit = str(ing.get("unit", ""))
-        
-        # If we have separate fields for cooking method, we could append it, 
+        temp_weights.append(ing.amount)
+    
+    tot_w = sum(temp_weights)
+    # we want to calculate the nutrient content for 100g of the dish. but  it can return 1 serve of dish equal to for example 150 g.
+    # so we need to multiply the amount of each ingredient by the weight factor to get the nutrient content for 100g of the dish.
+    weight_factor = 100 / tot_w
+
+    for ing in ingredients:
+        name = ing.name
+        amount = round(ing.amount * weight_factor, 2)
+        unit = ing.unit
+        # query = ing.name +', '+ ing.cook_method
+
+        # If we have separate fields for cooking method, we could append it,
         # but usually the agent prepares the 'name' string.
         # The user instruction says "dish_name + ,ingredient_name + ,cooking_method"
-        
+
         grams = _convert_to_grams(amount, unit)
         queries.append(name)
         weights.append(grams)
@@ -185,17 +193,20 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[Dict[str, Any]]) 
         for f in (it.nutrients or []):
             name = f.nutrientName
             unit = f.unit
-            if name not in totals:
-                totals[name] = NutrientField(
-                    nutrientName=name,
-                    value=f.value,
+            new_name = name + "(" + unit + ")"
+            if name in totals and new_name not in totals:
+                print(f"Warning: There are two different units for {name}. {unit} != {totals[name].unit}")
+            if new_name not in totals:
+                totals[new_name] = NutrientField(
+                    nutrientName=new_name,
+                    value=round(f.value, 2),
                     unit=f.unit,
                     source=f.source,
                 )
-            elif name in totals and unit == totals[name].unit:
-                totals[name].value += f.value
-            elif name in totals:
-                 print(f"Warning: Unit mismatch for {name} in batch sum. {unit} != {totals[name].unit}")
+            elif new_name in totals and unit == totals[new_name].unit:
+                totals[new_name].value += round(f.value, 2)
+            elif new_name in totals and unit != totals[new_name].unit:
+                 print(f"Warning: Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
 
     return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values()))
 
@@ -203,20 +214,22 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[Dict[str, Any]]) 
 nutrient_calc_agent = Agent(
     name="nutrient_calc_agent",
     instructions="""
-You are a professional nutrition analyst. Use the official source nutrient database to calculate the nutrient content of a dish. You will receive:
-   - The dish name.
-   - A structured list of ingredients of that dish.
-   - A data source preference (e.g.,'CNF', 'USDA').
+                    You are a professional nutrition analyst. Use the official source nutrient database to calculate the nutrient content of a dish. You will receive:
+                    - The dish name.
+                    - A structured list of ingredients of that dish.
+                    - A data source preference (e.g.,'CNF', 'USDA').
 
-Instructions:
-- PRIMARY STRATEGY: Use the 'calculate_dish_nutrients' tool to calculate the entire dish in one step. This is the most efficient method.
-- Pass the list of ingredients directly to 'calculate_dish_nutrients'. Ensure each ingredient has 'name', 'amount', and 'unit'.
-- Construct the ingredient 'name' to include relevant details like cooking method (e.g., "chicken breast, grilled").
-- Only use single-ingredient tools if the batch tool fails or for specific clarifications.
-- Return structured output only.
+                    Instructions:
+                    - PRIMARY STRATEGY: Use the 'calculate_dish_nutrients' tool to calculate the entire dish in one step. This is the most efficient method.
+                    - Pass the list of ingredients directly to 'calculate_dish_nutrients'. Ensure each ingredient has 'name', 'amount','unit' and 'cook_method'. 
+                    - Construct the ingredient 'name' to include relevant details like cooking method (e.g., "chicken breast, grilled" or "spaghetti, boiled").
+                    - if the ingredient is a composite ingredient, use the ingredient to calculate the nutrient content not subingredients.
+                    - You have to return the nutrient content for all nutrients even if their value is 0.
+                    - Return structured output only.
+                    - Return the nutrient content for all nutrients. you are disallowed to return only some nutrients.
 
-""",
-    tools=[calculate_dish_nutrients, get_nutrient_content, sum_nutrients],
+                """,
+    tools=[calculate_dish_nutrients],
     model='gpt-4.1',
     output_type=NutrientOutput,  # For structured data output validation
 )

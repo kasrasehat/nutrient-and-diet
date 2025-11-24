@@ -135,8 +135,8 @@ class IngredientExtractionOutput(BaseModel):
 
  
 class NutrientField(BaseModel):
-    nutrientName: NutrientNames
-    value: float
+    nutrientName: str = Field(description="Name of the nutrient")
+    value: float = Field(description="Value of the nutrient")
     source: Literal[
         "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
         "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
@@ -249,6 +249,10 @@ class SimpleIngredient(BaseModel):
     name: str
     amount: float
     unit: UnitEnum
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
 
 class FlattenedIngredientList(BaseModel):
     dish_name: str

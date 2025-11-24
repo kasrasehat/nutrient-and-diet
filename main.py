@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException
+from contextlib import asynccontextmanager
 from fastapi.responses import JSONResponse, RedirectResponse
 import openai
 import os
@@ -16,7 +17,25 @@ OPENAI_API_KEY=os.getenv("OPENAI_API_KEY")
 from agents import set_tracing_export_api_key
 set_tracing_export_api_key(OPENAI_API_KEY)
 
-app = FastAPI(title="IntRest AI Microservice")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Handle application startup and shutdown events."""
+    # Startup
+    try:
+        from RAG.rag_system import get_vectordb_state
+        print("Pre-loading vector databases...")
+        state = get_vectordb_state()
+        print(f"Successfully loaded vector databases: {list(state.keys())}")
+    except Exception as e:
+        print(f"Warning: Failed to pre-load vector databases: {e}")
+        # Don't fail the startup if vector DB loading fails
+
+    yield
+
+    # Shutdown (if needed in the future)
+    pass
+
+app = FastAPI(title="IntRest AI Microservice", lifespan=lifespan)
 
 async def decompose_composite_ingredients(extracted: IngredientExtractionOutput) -> IngredientExtractionOutput:
     simple_ingredients = []
@@ -240,6 +259,9 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
 
         # Step 2: Decompose any composite ingredients
         flattened_ingredients = await decompose_composite_ingredients(extracted)
+        weight_factor = 100/sum([ing.amount for ing in flattened_ingredients.ingredients])
+        for ing in flattened_ingredients.ingredients:
+            ing.amount = round(ing.amount * weight_factor, 2)
 
         # Step 3: Nutrient calculation
         nutrient_input = NutrientCalculationInput(

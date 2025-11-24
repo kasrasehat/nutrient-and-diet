@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 import os
 import regex as re
 import numpy as np
+import redis
 from PIL import Image
 from langchain_community.vectorstores import Chroma
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
@@ -753,10 +754,16 @@ def generate_llm_answer_with_references_batch(
         if q_idx in ry_results:
             retention_value, yield_value = ry_results[q_idx]
         else:
-             retention_value, yield_value = {}, 1.0
+            retention_value, yield_value = {}, 1.0
 
         if not retention_value:
              retention_value = {} # ensure dict
+        
+        # cache the results in redis
+        redis_client = vectordb_state["redis_client"]
+        cached_results = {"full_doc":json.dumps(doc.metadata), "retention_value": json.dumps(retention_value), "yield_value": str(yield_value)}
+         # Store query state in Redis hash
+        redis_client.hmset(query, cached_results)
 
         # Apply factors
         final_results_for_query = []
@@ -913,7 +920,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
             food_desc = refs[0]["description"]
         if not food_desc:
             food_desc = refs[idx]["description"]
-        
+
         cook_type_retrieved = _heuristic_cook_type(food_desc)
         cook_type_reference = _heuristic_cook_type(text_query)
         
@@ -980,7 +987,7 @@ def _heuristic_cook_type(text: str) -> str:
     if "braise" in t or "braised" in t:
         return "braised"
     return "raw"
-
+    
 
 def run_query_batch(
     vectordb_state, 
@@ -1103,6 +1110,7 @@ def get_vectordb_state() -> Dict[str, Any]:
       - text_db
       - yield_db
       - retention_db
+      - redis_client
 
     Environment variables (optional):
       - OPENAI_API_KEY
@@ -1110,10 +1118,37 @@ def get_vectordb_state() -> Dict[str, Any]:
       - YIELD_DB_DIR
       - RETENTION_DB_DIR
       - RAG_EMBEDDING_MODEL (fallback for embedding_model)
+      - REDIS_HOST (default: localhost)
+      - REDIS_PORT (default: 6379)
+      - REDIS_PASSWORD (optional)
+      - CACHE_EXPIRY (default: 86400 seconds = 24 hours)
     """
     global _CACHED_STATE
     if _CACHED_STATE is not None:
         return _CACHED_STATE
+
+    # Redis Connection
+    REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+    REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+    CACHE_EXPIRY = int(os.getenv("CACHE_EXPIRY", 86400))  # Default 24 hours
+    REDIS_PASSWORD = os.getenv("REDIS_PASSWORD")  # None if not set
+
+    # Connect to Redis - Only pass password if it exists
+    if REDIS_PASSWORD:
+        redis_client = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=0,
+            decode_responses=True,
+            password=REDIS_PASSWORD
+        )
+    else:
+        redis_client = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=0,
+            decode_responses=True
+        )
 
     model = os.getenv("RAG_EMBEDDING_MODEL", "text-embedding-3-small")
     embedder = OpenAITextEmbeddings(model_name=model, api_key=os.getenv("OPENAI_API_KEY"))
@@ -1131,9 +1166,9 @@ def get_vectordb_state() -> Dict[str, Any]:
 
     text_db = Chroma(
         persist_directory=str(text_dir),
-        collection_name="food_description",
-        embedding_function=embedder,
-    )
+                    collection_name="food_description",
+                    embedding_function=embedder,
+                )
     yield_db = Chroma(
         persist_directory=str(yield_dir),
         collection_name="yield",
@@ -1146,11 +1181,12 @@ def get_vectordb_state() -> Dict[str, Any]:
     )
 
     _CACHED_STATE = {
-        "text_embedder": embedder,
-        "text_db": text_db,
-        "yield_db": yield_db,
-        "retention_db": retention_db,
-    }
+                "text_embedder": embedder,
+                "text_db": text_db,
+                "yield_db": yield_db,
+                "retention_db": retention_db,
+                "redis_client": redis_client,
+                     }
     return _CACHED_STATE
 
 
@@ -1174,13 +1210,101 @@ def query_ingredient_nutrients_batch(
     """
     High-level function to query nutrients for a batch of ingredient descriptions.
     Returns a list of lists of dicts (one list of nutrients per ingredient).
+
+    Features:
+    - Deduplicates ingredients with same name by summing weights
+    - Checks Redis cache for existing queries
+    - Only processes non-cached ingredients through LLM
     """
     state = get_vectordb_state()
+    redis_client = state["redis_client"]
+
     if weights_grams is None:
         weights_grams = [100.0] * len(ingredient_descriptions)
-        
-    results = run_query_batch(state, ingredient_descriptions, weights=weights_grams)
-    return results
+
+    # Step 1: Group ingredients by name and sum weights for duplicates
+    ingredient_groups = {}
+    for desc, weight in zip(ingredient_descriptions, weights_grams):
+        desc = desc.strip()
+        if desc in ingredient_groups:
+            ingredient_groups[desc] += weight
+        else:
+            ingredient_groups[desc] = weight
+
+    # Step 2: Check cache for each unique ingredient
+    cached_results = {}
+    uncached_queries = []
+    uncached_weights = []
+
+    for ingredient, weight in ingredient_groups.items():
+        stored_state = redis_client.hgetall(ingredient)
+        if stored_state:
+            # Parse cached data and reprocess with current weight
+            try:
+                full_doc = json.loads(stored_state.get("full_doc", "{}"))
+                retention_value_str = json.loads(stored_state.get("retention_value", "{}"))
+                yield_value = float(stored_state.get("yield_value", "1.0"))
+
+                # Parse retention_value from string if needed
+                if isinstance(retention_value_str, str):
+                    retention_value = eval(retention_value_str) if retention_value_str != "{}" else {}
+                else:
+                    retention_value = retention_value_str or {}
+
+                # Reapply nutrient calculation logic for cached data
+                results = parse_dicts_string(full_doc['nutrients'])
+
+                # Apply factors (same logic as in generate_llm_answer_with_references_batch)
+                final_results_for_query = []
+                retention_keys = set(retention_value.keys()) if retention_value else set()
+
+                for result in results:
+                    normalized_name = normalize_nutrient_name(result["nutrient_name"])
+                    if normalized_name in retention_keys:
+                        factor = retention_value[normalized_name]
+                        result["value"] = result["value"] * factor * yield_value * weight / 100.0
+                    else:
+                        result["value"] = result["value"] * yield_value * weight / 100.0
+
+                    final_results_for_query.append(result)
+
+                cached_results[ingredient] = final_results_for_query
+
+            except Exception as e:
+                print(f"[WARN] Failed to process cached data for '{ingredient}': {e}")
+                uncached_queries.append(ingredient)
+                uncached_weights.append(weight)
+        else:
+            uncached_queries.append(ingredient)
+            uncached_weights.append(weight)
+
+    print(f"[INFO] Cache status: {len(cached_results)} cached, {len(uncached_queries)} to process")
+
+    # Step 3: Process uncached queries if any
+    new_results = {}
+    if uncached_queries:
+        print(f"[INFO] Processing {len(uncached_queries)} uncached queries...")
+        batch_results = run_query_batch(state, uncached_queries, weights=uncached_weights)
+
+        # Store results in new_results dict
+        for query, result in zip(uncached_queries, batch_results):
+            new_results[query] = result
+    else:
+        print("[OK] All queries served from cache!")
+
+    # Step 4: Combine results in original order
+    final_results = []
+    for original_desc in ingredient_descriptions:
+        original_desc = original_desc.strip()
+
+        if original_desc in cached_results:
+            # Use processed cached result
+            final_results.append(cached_results[original_desc])
+        else:
+            # Use new result from batch processing
+            final_results.append(new_results.get(original_desc, []))
+
+    return final_results
 
 
 if __name__ == "__main__":

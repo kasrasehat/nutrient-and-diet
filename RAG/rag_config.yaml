@@ -45,6 +45,8 @@ system_prompt: |-
 
                         "Survey (FNDDS)" or similar survey/composite types.
 
+                        "market_acquistion"
+
                         Candidates may contain extra fields, but you must ignore them for your output.
 
                         2. Absolute constraints
@@ -93,6 +95,8 @@ system_prompt: |-
                         Experimental Foods – Prototype or research entries; use only when needed.
 
                         FNDDS / Survey / composite foods – Composite dietary intake items; use only as a fallback approximation.
+
+                        you are disallowed to select candidate with market_acquistion data_type.
 
                         Apply this logic:
 
