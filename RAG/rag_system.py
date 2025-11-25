@@ -21,6 +21,115 @@ from pathlib import Path as _Path
 import ast
 from langchain_core.messages import SystemMessage, HumanMessage
 
+# ---------------- RAG cost tracking ----------------
+
+# Pricing in USD per 1M tokens (approximate; update if your account uses different pricing)
+_RAG_LLM_PRICING: Dict[str, Dict[str, float]] = {
+    # Default RAG LLM in this repo
+    "gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    # Common aliases resolved via alias_map further below
+    "gpt-4o": {"input": 5.0, "output": 15.0},  # example; adjust if needed
+    "gpt-4.1": {"input": 5.0, "output": 15.0},
+}
+
+# Embedding model pricing (USD per 1M tokens)
+_RAG_EMBED_PRICING: Dict[str, float] = {
+    "text-embedding-3-small": 0.02,
+}
+
+_RAG_COST_STATE: Dict[str, float] = {
+    "embedding_tokens": 0.0,
+    "embedding_cost_usd": 0.0,
+    "llm_input_tokens": 0.0,
+    "llm_output_tokens": 0.0,
+    "llm_cost_usd": 0.0,
+}
+
+
+def _reset_rag_cost_state() -> None:
+    """Reset RAG cost accumulators."""
+    _RAG_COST_STATE["embedding_tokens"] = 0.0
+    _RAG_COST_STATE["embedding_cost_usd"] = 0.0
+    _RAG_COST_STATE["llm_input_tokens"] = 0.0
+    _RAG_COST_STATE["llm_output_tokens"] = 0.0
+    _RAG_COST_STATE["llm_cost_usd"] = 0.0
+
+
+def _estimate_tokens(text: str) -> int:
+    """
+    Very rough token estimator used only for pricing embeddings.
+    Assumes ~4 characters per token.
+    """
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
+
+def _add_rag_embedding_usage(model_name: str, tokens: int) -> float:
+    """
+    Record embedding token usage and return cost for this call.
+    """
+    if tokens <= 0:
+        return 0.0
+    price = _RAG_EMBED_PRICING.get(model_name)
+    if not price:
+        return 0.0
+    cost = tokens / 1_000_000.0 * price
+    _RAG_COST_STATE["embedding_tokens"] += float(tokens)
+    _RAG_COST_STATE["embedding_cost_usd"] += cost
+    return cost
+
+
+def _add_rag_llm_usage(model_name: str, input_tokens: int, output_tokens: int) -> float:
+    """
+    Record LLM token usage and return cost for this batch.
+    """
+    if input_tokens < 0:
+        input_tokens = 0
+    if output_tokens < 0:
+        output_tokens = 0
+    pricing = _RAG_LLM_PRICING.get(model_name)
+    if not pricing:
+        return 0.0
+
+    input_cost = input_tokens / 1_000_000.0 * pricing["input"]
+    output_cost = output_tokens / 1_000_000.0 * pricing["output"]
+    total = input_cost + output_cost
+
+    _RAG_COST_STATE["llm_input_tokens"] += float(input_tokens)
+    _RAG_COST_STATE["llm_output_tokens"] += float(output_tokens)
+    _RAG_COST_STATE["llm_cost_usd"] += total
+    return total
+
+
+def get_rag_cost_summary(reset: bool = True) -> Dict[str, float]:
+    """
+    Return a summary of RAG embedding + LLM usage and cost.
+
+    Returns a dict with:
+      - embedding_tokens
+      - embedding_cost_usd
+      - llm_input_tokens
+      - llm_output_tokens
+      - llm_cost_usd
+      - rag_total_cost_usd
+
+    If reset=True (default), the internal counters are cleared after reading.
+    """
+    summary = {
+        "embedding_tokens": float(_RAG_COST_STATE["embedding_tokens"]),
+        "embedding_cost_usd": float(_RAG_COST_STATE["embedding_cost_usd"]),
+        "llm_input_tokens": float(_RAG_COST_STATE["llm_input_tokens"]),
+        "llm_output_tokens": float(_RAG_COST_STATE["llm_output_tokens"]),
+        "llm_cost_usd": float(_RAG_COST_STATE["llm_cost_usd"]),
+    }
+    summary["rag_total_cost_usd"] = summary["embedding_cost_usd"] + summary["llm_cost_usd"]
+
+    if reset:
+        _reset_rag_cost_state()
+
+    return summary
+
 # Special fixes where normalized main-name differs from retention key
 SPECIAL_ALIASES = {
     "vitamin_a_rae": "vitamin_a_re",  # USDA name vs your retention key
@@ -147,7 +256,8 @@ class OpenAITextEmbeddings:
         resolved_key = self._resolve_api_key(explicit_key=api_key)
         # Mask the API key for security
         masked_key = resolved_key[:8] + "..." + resolved_key[-4:] if len(resolved_key) > 12 else resolved_key
-        print(f"✓ OpenAI client initialized with key: {masked_key}")
+        print(f"[OK] OpenAI client initialized with key: {masked_key}")
+        self.model_name = model_name
         self.embeddings = OpenAIEmbeddings(
             model=model_name,
             openai_api_key=resolved_key
@@ -195,9 +305,24 @@ class OpenAITextEmbeddings:
         raise ValueError("OPENAI_API_KEY environment variable is not set. Set it in .env (single line) or pass --openai-api-key.")
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        # Estimate token usage for embeddings and track cost
+        total_tokens = sum(_estimate_tokens(t) for t in texts)
+        cost = _add_rag_embedding_usage(self.model_name, total_tokens)
+        if total_tokens > 0:
+            print(
+                f"[RAG COST] Embeddings model={self.model_name} "
+                f"tokens={total_tokens} cost_usd={cost:.6f}"
+            )
         return self.embeddings.embed_documents(texts)
 
     def embed_query(self, text: str) -> List[float]:
+        tokens = _estimate_tokens(text)
+        cost = _add_rag_embedding_usage(self.model_name, tokens)
+        if tokens > 0:
+            print(
+                f"[RAG COST] Embedding query model={self.model_name} "
+                f"tokens={tokens} cost_usd={cost:.6f}"
+            )
         return self.embeddings.embed_query(text)
 
 def find_similar_text_by_vector_via_state(state_db: Chroma, text_query_embedding: List[float], k: int, fetch_k: np.int_):
@@ -675,8 +800,29 @@ def generate_llm_answer_with_references_batch(
         try:
             # llm.batch sends them in one go (or manages concurrency)
             responses = llm.batch(message_batches)
-            
+
+            # Track total token usage for this batch
+            total_input_tokens = 0
+            total_output_tokens = 0
+
             for q_idx, resp in enumerate(responses):
+                # Extract token usage metadata if available
+                in_tok = out_tok = 0
+                usage_meta = getattr(resp, "usage_metadata", None)
+                if isinstance(usage_meta, dict):
+                    in_tok = int(usage_meta.get("input_tokens") or usage_meta.get("prompt_tokens") or 0)
+                    out_tok = int(usage_meta.get("output_tokens") or usage_meta.get("completion_tokens") or 0)
+                else:
+                    resp_meta = getattr(resp, "response_metadata", None)
+                    if isinstance(resp_meta, dict):
+                        token_usage = resp_meta.get("token_usage") or resp_meta.get("usage") or {}
+                        if isinstance(token_usage, dict):
+                            in_tok = int(token_usage.get("input_tokens") or token_usage.get("prompt_tokens") or 0)
+                            out_tok = int(token_usage.get("output_tokens") or token_usage.get("completion_tokens") or 0)
+
+                total_input_tokens += in_tok
+                total_output_tokens += out_tok
+
                 raw_content = getattr(resp, "content", "") or ""
                 normalized = clean_json_string(str(raw_content))
                 try:
@@ -701,8 +847,17 @@ def generate_llm_answer_with_references_batch(
                     cook_type = _heuristic_cook_type(food_desc)
                     selections[q_idx] = (idx, food_desc, cook_type)
 
+            # After processing all responses, record LLM cost for this batch
+            if total_input_tokens or total_output_tokens:
+                batch_cost = _add_rag_llm_usage(chosen_model, total_input_tokens, total_output_tokens)
+                print(
+                    f"[RAG COST] LLM model={chosen_model} "
+                    f"input_tokens={total_input_tokens} output_tokens={total_output_tokens} "
+                    f"cost_usd={batch_cost:.6f}"
+                )
+
         except Exception as e:
-            print(f"❌ generate_llm_answer_with_references_batch failed: {e}")
+            print(f"[ERROR] generate_llm_answer_with_references_batch failed: {e}")
             # Fallback will be handled below for missing keys in selections
 
     # Fill missing selections with fallback
@@ -952,13 +1107,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
 
     except Exception as e:
         # Print error details for visibility, then robust fallback
-        print(f"❌ generate_llm_answer_with_references failed: {type(e).__name__}: {e}")
-        try:
-            import traceback as _tb
-            print("Traceback:")
-            print(_tb.format_exc())
-        except Exception:
-            pass
+        print(f"[ERROR] generate_llm_answer_with_references failed: {type(e).__name__}: {e}")
         # Robust fallback: choose first retrieval with heuristic cook_type
         chosen = refs[0]
         cook_type = _heuristic_cook_type(chosen["description"])
@@ -1221,6 +1370,13 @@ def query_ingredient_nutrients_batch(
 
     if weights_grams is None:
         weights_grams = [100.0] * len(ingredient_descriptions)
+        
+    if len(weights_grams) != len(ingredient_descriptions):
+        # adjust weights to match queries length
+        if len(weights_grams) < len(ingredient_descriptions):
+            weights_grams.extend([100.0] * (len(ingredient_descriptions) - len(weights_grams)))
+        else:
+            weights_grams = weights_grams[:len(ingredient_descriptions)]    
 
     # Step 1: Group ingredients by name and sum weights for duplicates
     ingredient_groups = {}
@@ -1310,7 +1466,7 @@ def query_ingredient_nutrients_batch(
 if __name__ == "__main__":
 
     # Example of batch usage
-    queries = ["7up", "grilled chicken breast", "apple", "قورمه سبزی"]
+    queries = ["7up", "coca", "banana", "mozarella cheese"]
     weights = [100, 200, 150]
         
     print(f"running batch query for: {queries}")

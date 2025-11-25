@@ -5,17 +5,85 @@ import openai
 import os
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
-from app.models.schemas import IngredientExtractionInput, IngredientExtractionOutput, NutrientOutput, NutrientCalculationInput, IngredientNutrientRequest, FoodLabelingInput, AllergenLabelingOutput, DietLabelingOutput, ExtractAndCalculateNutrient, ExtractAndLabel, ExtractAndLabelAndCalculateNutrient
+from agents.usage import Usage
+from agents.items import ModelResponse
+from typing import Dict, List, Any
+from app.models.schemas import (
+    IngredientExtractionInput,
+    IngredientExtractionOutput,
+    NutrientOutput,
+    NutrientCalculationInput,
+    IngredientNutrientRequest,
+    FoodLabelingInput,
+    AllergenLabelingOutput,
+    DietLabelingOutput,
+    ExtractAndCalculateNutrient,
+    ExtractAndLabel,
+    ExtractAndLabelAndCalculateNutrient,
+)
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
+from app.agents.custom_nutrient_calc import calculate_dish_nutrients
+from app.agents.custom_ingred_find import extract_ingredients_direct
+from RAG.rag_system import get_rag_cost_summary
 import json
 import uvicorn
 
 
-OPENAI_API_KEY=os.getenv("OPENAI_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 from agents import set_tracing_export_api_key
+
 set_tracing_export_api_key(OPENAI_API_KEY)
+
+# -------- Cost computation helpers --------
+
+# USD prices per 1M tokens (approximate; update to match your account)
+MODEL_PRICING: Dict[str, Dict[str, float]] = {
+    # All agents in this app are configured to use gpt-4.1
+    "gpt-4.1": {
+        "input_per_million": 5.0,   # $5.00 / 1M input tokens
+        "output_per_million": 15.0, # $15.00 / 1M output tokens
+    },
+}
+
+
+def _sum_usage(responses: List[ModelResponse]) -> Usage:
+    """Aggregate token usage across all model responses from an agent run."""
+    total = Usage()
+    for r in responses:
+        total.add(r.usage)
+    return total
+
+
+def _cost_for_model(model_name: Any, usage: Usage) -> Dict[str, Any]:
+    """
+    Compute USD cost for a given model + Usage.
+    Returns a dict with model, token counts, and cost breakdown.
+    """
+    model_name_str = str(model_name)
+    pricing = MODEL_PRICING.get(model_name_str)
+    data: Dict[str, Any] = {
+        "model": model_name_str,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "input_cost": None,
+        "output_cost": None,
+        "total_cost": None,
+    }
+    if not pricing:
+        return data
+
+    in_price = pricing["input_per_million"]
+    out_price = pricing["output_per_million"]
+
+    input_cost = usage.input_tokens / 1_000_000 * in_price
+    output_cost = usage.output_tokens / 1_000_000 * out_price
+
+    data["input_cost"] = input_cost
+    data["output_cost"] = output_cost
+    data["total_cost"] = input_cost + output_cost
+    return data
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -251,35 +319,73 @@ async def extract_ingredients_label_diets(input_data: IngredientExtractionInput)
 async def extract_ingredients_calculate_nutrients(request: IngredientNutrientRequest):
     try:
         # Step 1: Ingredient extraction
-        step1 = await Runner.run(
-            agent,
-            input=json.dumps(request.model_dump(exclude={"source"}))
+        # step1 = await Runner.run(
+        #     agent,
+        #     input=json.dumps(request.model_dump(exclude={"source"}))
+        # )
+        # extracted = IngredientExtractionOutput.model_validate(step1.final_output)
+        # Step 1: Ingredient extraction with custom direct agent
+        # Step 1: Ingredient extraction with custom direct model
+        extracted, ingred_cost_usd = extract_ingredients_direct(
+            request, model_name="gpt5-low"
         )
-        extracted = IngredientExtractionOutput.model_validate(step1.final_output)
 
         # Step 2: Decompose any composite ingredients
         # flattened_ingredients = await decompose_composite_ingredients(extracted)
-        weight_factor = 100/sum([ing.amount for ing in extracted.ingredients])
-        for ing in extracted.ingredients:
-            ing.amount = round(ing.amount * weight_factor, 2)
+        if extracted.ingredients:
+            weight_factor = 100/sum([ing.amount for ing in extracted.ingredients])
+            for ing in extracted.ingredients:
+                ing.amount = round(ing.amount * weight_factor, 3)
 
         # Step 3: Nutrient calculation
-        nutrient_input = NutrientCalculationInput(
-            dish_name=extracted.dish_name,
-            source=request.source,
-            ingredients=extracted.ingredients
-        )
+        # nutrient_input = NutrientCalculationInput(
+        #     dish_name=extracted.dish_name,
+        #     source=request.source,
+        #     ingredients=extracted.ingredients
+        # )
 
-        step3 = await Runner.run(
-            nutrient_calc_agent,
-            input=nutrient_input.model_dump_json()
-        )
+        # step3 = await Runner.run(
+        #     nutrient_calc_agent,
+        #     input=nutrient_input.model_dump_json()
+        # )
+        nutrients = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
+        
+        
+        # nutrients = NutrientOutput.model_validate(step3.final_output)
 
-        nutrients = NutrientOutput.model_validate(step3.final_output)
+        # ---- COST COMPUTATION ----
+        # 1) Agent costs (ingredient extractor + nutrient calculator)
+        # usage_ing = _sum_usage(step1.raw_responses)
+        # cost_ing = _cost_for_model(agent.model, usage_ing)
+
+        # usage_nutr = _sum_usage(step3.raw_responses)
+        # cost_nutr = _cost_for_model(nutrient_calc_agent.model, usage_nutr)
+
+        # 1) Ingredient model cost (approximated inside extract_ingredients_direct)
+        total_agent_cost = float(ingred_cost_usd or 0.0)
+        # for c in (cost_ing, cost_nutr):
+        # for c in (cost_ing):
+        # if cost_ing["total_cost"] is not None:
+        #     total_agent_cost += float(cost_ing["total_cost"])
+
+        # 2) RAG cost (embeddings + LLM inside rag_system)
+        rag_cost = get_rag_cost_summary(reset=True)
+        rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
+
+        total_cost_usd = total_agent_cost + rag_total
+
+        print(
+            "[COST] /extract-ingredients-and-calculate-nutrients "
+            f"dish={extracted.dish_name!r} "
+            f"ingredient_model_cost_usd={total_agent_cost:.6f} "
+            f"rag_cost={rag_cost} TOTAL={total_cost_usd:.6f} USD"
+        )
+        # ---- END COST COMPUTATION ----
 
         return ExtractAndCalculateNutrient(
             ingredients=extracted,
-            nutrients=nutrients
+            nutrients=nutrients,
+            # total_cost_usd=total_cost_usd,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

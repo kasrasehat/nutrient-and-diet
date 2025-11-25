@@ -154,7 +154,7 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
 
     for ing in ingredients:
         name = ing.name
-        amount = round(ing.amount * weight_factor, 2)
+        amount = round(ing.amount * weight_factor, 3)
         unit = ing.unit
         # query = ing.name +', '+ ing.cook_method
 

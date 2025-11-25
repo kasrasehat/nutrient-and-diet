@@ -1,0 +1,202 @@
+import os
+from typing import List, Optional, Tuple
+import tiktoken
+from langchain_openai import ChatOpenAI
+from app.models.schemas import IngredientExtractionOutput, IngredientNutrientRequest
+
+# Approximate USD prices per 1M tokens (update to match your account)
+_INGREDIENT_MODEL_PRICING = {
+    "gpt-4o-mini": {"input_per_million": 0.15, "output_per_million": 0.60},
+    "gpt-4o": {"input_per_million": 5.0, "output_per_million": 15.0},
+    "gpt-5": {"input_per_million": 5.0, "output_per_million": 15.0},
+    "gpt-5-1": {"input_per_million": 5.0, "output_per_million": 15.0},
+}
+
+
+def _estimate_tokens(text: str, model_name: str) -> int:
+    """Estimate token count for a given text and model."""
+    base_model = model_name
+    # tiktoken might not know about future models; map them to a close family
+    if model_name in {"gpt-5", "gpt-5-1"}:
+        base_model = "gpt-4o-mini"
+    try:
+        enc = tiktoken.encoding_for_model(base_model)
+        return len(enc.encode(text))
+    except Exception:
+        # Fallback: rough heuristic 4 chars per token
+        return max(1, len(text) // 4)
+
+
+def _cost_for_ingredient_model(model_name: str, input_tokens: int, output_tokens: int) -> float:
+    """Compute approximate USD cost for ingredient extraction model."""
+    pricing = _INGREDIENT_MODEL_PRICING.get(model_name)
+    if not pricing:
+        return 0.0
+    in_price = pricing["input_per_million"]
+    out_price = pricing["output_per_million"]
+    input_cost = input_tokens / 1_000_000 * in_price
+    output_cost = output_tokens / 1_000_000 * out_price
+    return input_cost + output_cost
+
+
+def extract_ingredients_direct(
+    request: IngredientNutrientRequest,
+    model_name: str = "gpt5-low",
+) -> Tuple[IngredientExtractionOutput, float]:
+    """
+    Extracts ingredients from a food query using a structured output LLM model.
+    """
+    
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+
+    # Dynamic router model instantiation logic
+    alias_map = {
+        "gpt40": "gpt-4o",
+        "gpt-40": "gpt-4o",
+        "gpt4o": "gpt-4o",
+        "gpt4o-mini": "gpt-4o-mini",
+        "gpt-4o-mini": "gpt-4o-mini",
+        "gpt5-low": "gpt-5",
+        "gpt5-medium": "gpt-5",
+        "gpt5-high": "gpt-5",
+        "gpt5-nano": "gpt-5-nano",
+        "gpt-5-nano": "gpt-5-nano",
+        "gpt5-1": "gpt-5-1",  # Added gpt5-1 as requested
+    }
+    chosen_model = alias_map.get(model_name, model_name)
+
+    _llm_kwargs = {
+        "model": chosen_model,
+        "temperature": 0,
+        "api_key": openai_api_key,
+    }
+
+    if chosen_model in ["gpt-5", "gpt-5-1"]:
+        _llm_kwargs["reasoning"] = {"effort": "low"}
+
+    model = ChatOpenAI(**_llm_kwargs)
+
+    # Configure model with structured output
+    structured_llm = model.with_structured_output(IngredientExtractionOutput)
+
+    # Construct the prompt
+    # prompt = f"""
+    # You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100g**.
+
+    # Input:
+    # Dish Name: {request.dish_name}
+    # Description: {request.description or "N/A"}
+    # Cuisine Type: {request.cuisine_type or "N/A"}
+
+    # Task:
+    # 1. Generate a list of ingredients commonly used in the dish, including estimated **amounts** and **units per 100g of the dish**.
+    # 2. Use the cuisine type and description to infer appropriate ingredients, preparation styles, and cooking method.
+    # 3. Keep amounts realistic and ensure units are provided where possible.
+    # 4. Normalize the `name` to the base ingredient without prep adjectives (e.g., "onion", not "chopped onion").
+    # 5. if the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
+
+    # Output must strictly conform to the IngredientExtractionOutput schema.
+    # """
+    prompt = f"""
+                You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100 g of the final dish**.
+
+                Input:
+                - Dish Name: {request.dish_name}
+                - Description: {request.description or "N/A"}
+                - Cuisine Type: {request.cuisine_type or "N/A"}
+
+                Your goals:
+                1. First, classify the input into one of two categories:
+
+                a) **Standardized / single-item food** that typically appears in nutrient databases (like USDA/FDC) as its own entry, including:
+                    - Branded commercial products: "7up", "Coca-Cola", "Pepsi", "Sprite", "Nutella", "Red Bull", etc.
+                    - Generic commercial/packaged items: sauces, dips, spreads, dressings, drinks, and similar, for example:
+                        - "hummus"
+                        - "ketchup"
+                        - "mayonnaise"
+                        - "soy sauce"
+                        - "pesto"
+                        - "tahini"
+                        - "peanut butter"
+                        - "ranch dressing"
+                        - "chocolate syrup"
+                        - "cola"
+                    - Also variants that clearly refer to the standard product, e.g. "hummus, commercial", "ketchup, tomato", "soy sauce, reduced sodium", etc.
+
+                b) **Recipe-style dish** that is normally prepared from multiple ingredients (e.g., "chicken curry", "Caesar salad", "spaghetti bolognese", "grilled chicken sandwich").
+
+                Heuristics:
+                - If the name is a short noun phrase that commonly exists as a ready-made packaged food (e.g., "hummus", "ketchup", "mayonnaise"), prefer category (a).
+                - If the user explicitly mentions "homemade", "my recipe", or lists components in the description, treat it as a recipe-style dish (category (b)), even if it could also exist as a packaged product (e.g., "homemade hummus" → recipe-style).
+
+                2. If it is a **standardized / single-item food** (category a):
+                - **Do NOT decompose it** into internal components like water, sugar, chickpeas, oil, etc.
+                - Treat the entire food as a **single ingredient**.
+                - Use the dish name itself (normalized only for casing/formatting) as the ingredient name.
+                - Example behavior:
+                    - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g"}}]
+                    - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g"}}]
+                    - Dish: "ketchup" → ingredients: [{{"name": "ketchup", "amount": 100.0, "unit": "g"}}]
+                    - Dish: "hummus" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g"}}]
+                - In this case, you are **only mapping the product name**, not reconstructing a recipe.
+                - The ingredient list will usually contain **exactly one ingredient** for such items.
+
+                3. If it is a **recipe-style dish** (category b):
+                - Generate a list of ingredients commonly used in the dish.
+                - For each ingredient, estimate the **amount per 100 g of the final dish** and provide a unit (preferably "g" or "ml" where applicable).
+                - Use the cuisine type and description to infer appropriate ingredients, preparation styles, and (if helpful) cooking methods.
+                - Keep amounts realistic and consistent so that the sum of ingredient amounts is roughly **100 g** of the final dish.
+                - The sum of sub-ingredients amounts should be exactly same as the amount of the parent ingredient.
+
+                Normalization rules:
+                - Normalize the `name` to the **base ingredient** without prep adjectives, unless the cooking method is important:
+                    - Use "onion" instead of "chopped onion"
+                    - Use "tomato" instead of "diced tomato"
+                - Impostant: It is important to capture the cooking method for a non-raw ingredient and append it to food name after a comma. for example:
+                    - "chicken breast, grilled"
+                    - "tomato, boiled"
+                    - "tomato, simmered"
+                    - "meat, roasted"
+                - For ingredients that are raw, just use the base name (e.g., "onion", "tomato", "cucumber").
+
+                4. General rules:
+                - **Never** invent decomposition for clearly branded or generic standardized products that appear as atomic entries in nutrient databases (soft drinks, many sauces, dips, spreads, yogurts, and ready-made items like hummus, ketchup, mayonnaise, soy sauce, etc.).
+                - Only decompose when the input clearly refers to a **dish/recipe** rather than a standardized item, or when the user explicitly indicates it’s homemade.
+                - For multi-ingredient home-style dishes, focus on **typical recipe composition**, not rare variations.
+                - Use realistic ingredient lists (avoid extremely long or exotic lists unless clearly justified by the dish).
+                - Avoid vague names like "spices" or "seasonings" unless absolutely necessary; prefer explicit ingredients such as "cumin", "black pepper", "paprika", etc., when they are clearly typical.
+
+                Output:
+                - Output must strictly conform to the `IngredientExtractionOutput` schema.
+                - Ensure that:
+                - `dish_name` is set appropriately.
+                - `ingredients` is a list of ingredient objects with valid `name`, `amount`, and `unit` where possible.
+                - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself.
+                - If the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
+
+                Remember:
+                - The main purpose is to provide a clean mapping from the dish to ingredients per **100 g**, while preserving standardized foods (like 7up and hummus) as atomic single-ingredient items that match nutrient databases.
+                """
+
+    # Estimate input tokens
+    input_tokens = _estimate_tokens(prompt, chosen_model)
+
+    # Invoke the model
+    result: IngredientExtractionOutput = structured_llm.invoke(prompt)
+
+    # Estimate output tokens based on the structured result JSON
+    try:
+        result_json = result.model_dump_json()
+    except Exception:
+        result_json = ""
+    output_tokens = _estimate_tokens(result_json, chosen_model)
+
+    cost_usd = _cost_for_ingredient_model(chosen_model, input_tokens, output_tokens)
+
+    print(
+        f"[COST] IngredientExtraction model={chosen_model} "
+        f"input_tokens={input_tokens} output_tokens={output_tokens} "
+        f"cost_usd={cost_usd:.6f}"
+    )
+
+    return result, cost_usd

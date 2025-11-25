@@ -101,10 +101,7 @@ class SubIngredient(BaseModel):
         default=None,
         description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
     )
-    doneness: Optional[DonenessEnum] = Field(
-        default=None,
-        description="Optional doneness for meats (e.g., 'medium_rare')."
-    )
+    
 
 
 class Ingredient(BaseModel):
@@ -115,10 +112,6 @@ class Ingredient(BaseModel):
     cook_method: Optional[CookMethodEnum] = Field(
         default=None,
         description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
-    )
-    doneness: Optional[DonenessEnum] = Field(
-        default=None,
-        description="Optional doneness for meats (e.g., 'medium_rare')."
     )
     sub_ingredients: Optional[List[SubIngredient]] = Field(
         default=None,
