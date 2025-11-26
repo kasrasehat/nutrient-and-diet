@@ -1,8 +1,10 @@
+import json
 import os
 from typing import List, Optional, Tuple
 import tiktoken
 from langchain_openai import ChatOpenAI
 from app.models.schemas import IngredientExtractionOutput, IngredientNutrientRequest
+from RAG.rag_system import get_vectordb_state
 
 # Approximate USD prices per 1M tokens (update to match your account)
 _INGREDIENT_MODEL_PRICING = {
@@ -43,10 +45,37 @@ def extract_ingredients_direct(
     request: IngredientNutrientRequest,
     model_name: str = "gpt5-low",
 ) -> Tuple[IngredientExtractionOutput, float]:
-    """
-    Extracts ingredients from a food query using a structured output LLM model.
-    """
     
+    """
+    Checks if the query exists in cached data in redis.
+    If it does, it returns the cached data.
+    If it does not, it extracts the ingredients from the query using a structured output LLM model.
+    It then caches the data in redis.
+    It then returns the extracted ingredients and the cost of the model.
+    """
+    state = get_vectordb_state()
+    redis_client_food = state["redis_client_ingredient"]
+    request_payload = request.model_dump()
+    cache_key = json.dumps(request_payload, sort_keys=True)
+    stored_state = redis_client_food.hgetall(cache_key)
+    if stored_state:
+        result_raw = stored_state.get("result")
+        cost_raw = stored_state.get("cost_usd")
+        if isinstance(result_raw, bytes):
+            result_raw = result_raw.decode("utf-8")
+        if isinstance(cost_raw, bytes):
+            cost_raw = cost_raw.decode("utf-8")
+        if result_raw and cost_raw:
+            cached_output = IngredientExtractionOutput.model_validate_json(result_raw)
+            cached_cost = float(cost_raw)
+            print(
+                f"[CACHE] IngredientExtraction cache hit for dish={request.dish_name} "
+                f"model={model_name}"
+            )
+            return cached_output, cached_cost
+
+    # Cache miss: fall through to live extraction
+
     openai_api_key = os.getenv("OPENAI_API_KEY")
 
     # Dynamic router model instantiation logic
@@ -192,11 +221,12 @@ def extract_ingredients_direct(
     output_tokens = _estimate_tokens(result_json, chosen_model)
 
     cost_usd = _cost_for_ingredient_model(chosen_model, input_tokens, output_tokens)
+    cost_message = f"""[COST] IngredientExtraction model={chosen_model}
+            input_tokens={input_tokens} output_tokens={output_tokens}
+            cost_usd={cost_usd:.6f}"""
+    print(cost_message)
 
-    print(
-        f"[COST] IngredientExtraction model={chosen_model} "
-        f"input_tokens={input_tokens} output_tokens={output_tokens} "
-        f"cost_usd={cost_usd:.6f}"
-    )
+    cached_results = {"result": result_json, "cost_usd": str(cost_usd)}
+    redis_client_food.hmset(cache_key, cached_results)
 
     return result, cost_usd

@@ -123,5 +123,7 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
                 totals[new_name].value += round(f.value, 2)
             elif new_name in totals and unit != totals[new_name].unit:
                  print(f"Warning: Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
+            else:
+                print(f"Warning: {new_name} not in totals")
 
     return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values()))

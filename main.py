@@ -29,7 +29,7 @@ from app.agents.custom_ingred_find import extract_ingredients_direct
 from RAG.rag_system import get_rag_cost_summary
 import json
 import uvicorn
-
+from RAG.rag_system import get_vectordb_state
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 from agents import set_tracing_export_api_key
@@ -256,7 +256,6 @@ async def generate_diet_labels(input_data: FoodLabelingInput):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-
 @app.post("/extract-ingredients-and-label-allergens", response_model=ExtractAndLabel)
 async def extract_ingredients_label_allergens(input_data: IngredientExtractionInput):
     try:
@@ -324,7 +323,29 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         #     input=json.dumps(request.model_dump(exclude={"source"}))
         # )
         # extracted = IngredientExtractionOutput.model_validate(step1.final_output)
-        # Step 1: Ingredient extraction with custom direct agent
+        state = get_vectordb_state()
+        redis_client_food = state["redis_client_food"]
+        request_payload = request.model_dump()
+        cache_key = json.dumps(request_payload, sort_keys=True)
+        stored_state = redis_client_food.hgetall(cache_key)
+        if stored_state:
+            ingredients = stored_state.get("ingredients")
+            cost_raw = stored_state.get("total_cost_usd")
+            nutrients = stored_state.get("nutrients")
+            if ingredients and cost_raw and nutrients:
+                extracted = IngredientExtractionOutput.model_validate_json(ingredients)
+                nutrients = NutrientOutput.model_validate_json(nutrients)
+                ingred_cost_usd = float(cost_raw)
+                print(
+                    "[CACHE] /extract-ingredients-and-calculate-nutrients HIT "
+                    f"dish={extracted.dish_name!r} total_cost_usd={ingred_cost_usd:.6f}"
+                )
+                return ExtractAndCalculateNutrient(
+                    ingredients=extracted,
+                    nutrients=nutrients,
+                )
+            else:
+                pass
         # Step 1: Ingredient extraction with custom direct model
         extracted, ingred_cost_usd = extract_ingredients_direct(
             request, model_name="gpt5-low"
@@ -380,6 +401,8 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
             f"ingredient_model_cost_usd={total_agent_cost:.6f} "
             f"rag_cost={rag_cost} TOTAL={total_cost_usd:.6f} USD"
         )
+        cached_results = {"ingredients": json.dumps(extracted.model_dump()), "total_cost_usd": str(total_cost_usd), "nutrients": json.dumps(nutrients.model_dump())}
+        redis_client_food.hmset(cache_key, cached_results)
         # ---- END COST COMPUTATION ----
 
         return ExtractAndCalculateNutrient(

@@ -807,6 +807,7 @@ def generate_llm_answer_with_references_batch(
 
             for q_idx, resp in enumerate(responses):
                 # Extract token usage metadata if available
+                print(f"Query: {text_queries[q_idx]}----> {json.loads(resp.content)["ingredient_name"]} --->Data type: {json.loads(resp.content)["data_type"]}")
                 in_tok = out_tok = 0
                 usage_meta = getattr(resp, "usage_metadata", None)
                 if isinstance(usage_meta, dict):
@@ -1291,11 +1292,40 @@ def get_vectordb_state() -> Dict[str, Any]:
             decode_responses=True,
             password=REDIS_PASSWORD
         )
+        redis_client_ingredient = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=1,
+            decode_responses=True,
+            password=REDIS_PASSWORD
+        )
+        
+        redis_client_food = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=2,
+            decode_responses=True,
+            password=REDIS_PASSWORD
+        )
     else:
         redis_client = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=0,
+            decode_responses=True
+        )
+        
+        redis_client_ingredient = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=1,
+            decode_responses=True
+        )
+        
+        redis_client_food = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=2,
             decode_responses=True
         )
 
@@ -1335,6 +1365,8 @@ def get_vectordb_state() -> Dict[str, Any]:
                 "yield_db": yield_db,
                 "retention_db": retention_db,
                 "redis_client": redis_client,
+                "redis_client_food": redis_client_food,
+                "redis_client_ingredient": redis_client_ingredient,
                      }
     return _CACHED_STATE
 
