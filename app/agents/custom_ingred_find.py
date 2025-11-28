@@ -161,12 +161,12 @@ def extract_ingredients_direct(
                 2. If it is a **standardized / single-item food** (category a):
                 - **Do NOT decompose it** into internal components like water, sugar, chickpeas, oil, etc.
                 - Treat the entire food as a **single ingredient**.
+                - within sub_ingredient decompose it into the base ingredients and the cook method.
                 - Use the dish name itself (normalized only for casing/formatting) as the ingredient name.
                 - Example behavior:
-                    - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g"}}]
-                    - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g"}}]
-                    - Dish: "ketchup" → ingredients: [{{"name": "ketchup", "amount": 100.0, "unit": "g"}}]
-                    - Dish: "hummus" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g"}}]
+                    - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 100.0, "unit": "g"}}...]}}]
+                    - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 65.0, "unit": "g"}}...,]}}]
+                    - Dish: "hummus" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 45.0, "unit": "g"}}...]}}]
                 - In this case, you are **only mapping the product name**, not reconstructing a recipe.
                 - The ingredient list will usually contain **exactly one ingredient** for such items.
 

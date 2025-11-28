@@ -807,7 +807,10 @@ def generate_llm_answer_with_references_batch(
 
             for q_idx, resp in enumerate(responses):
                 # Extract token usage metadata if available
-                print(f"Query: {text_queries[q_idx]}----> {json.loads(resp.content)["ingredient_name"]} --->Data type: {json.loads(resp.content)["data_type"]}")
+                d = json.loads(resp.content)
+                d_data_type = d.get("data_type", "")
+                d_ingredient_name = d.get("ingredient_name", "")
+                print(f"Query: {text_queries[q_idx]}----> {d_ingredient_name} ---> Data type: {d_data_type}")
                 in_tok = out_tok = 0
                 usage_meta = getattr(resp, "usage_metadata", None)
                 if isinstance(usage_meta, dict):
