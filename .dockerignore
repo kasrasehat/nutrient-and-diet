@@ -1,0 +1,113 @@
+###############################
+# General
+###############################
+.git
+.gitignore
+.dockerignore
+
+###############################
+# Python
+###############################
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+venv/
+env/
+.venv/
+.env/
+ENV/
+
+###############################
+# Logs & runtime files
+###############################
+*.log
+*.tmp
+*.temp
+*.pid
+*.seed
+*.out
+
+# Unit test / coverage reports
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+nosetests.xml
+coverage-html/
+
+# Type checking / tooling caches
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.pyre/
+
+###############################
+# OS / Editor specific
+###############################
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# VS Code / JetBrains
+.vscode/
+.idea/
+*.iml
+
+###############################
+# Project-specific ignores
+###############################
+
+# Local data and large vector DBs
+data/vectorDBs/
+Create_KB/__pycache__/
+app/__pycache__/
+RAG/__pycache__/
+
+# Zip / archive artifacts (often large)
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Jupyter & notebook checkpoints (if any)
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Misc
+*.bak
+*.swp
+*.swo
+
+
