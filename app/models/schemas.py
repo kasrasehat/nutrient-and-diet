@@ -212,6 +212,32 @@ class AllergenLabelingOutput(BaseModel):
 class DietLabelingOutput(BaseModel):
     diet_labels: List[str]
 
+class WeightField(BaseModel):
+    value: float = Field(
+        description=(
+            "Numeric portion size value, e.g. 100, 300, 500. "
+            "For 'per_serve', this is typically 1.0 (one serving)."
+        )
+    )
+    unit: Literal["g", "ml", "per_serve", None] = Field(
+        description=(
+            "Portion unit, must be one of: 'g', 'ml', or 'per_serve'. "
+            "For standardized foods, 'per_serve' means a typical serving "
+            "size inferred from nutrition standards (e.g. 330 ml for a cola can)."
+        )
+    )
+
+class ServeSize(BaseModel):
+    value: Optional[float] = Field(default=1, description="Numeric portion size value, e.g. 100, 300, 500. For 'per_serve', this is typically 1.0 (one serving).")
+    unit: Literal["g", "ml", "per_serve", None] = Field(
+        default="per_serve",
+        description=(
+            "Portion unit, must be one of: 'g', 'ml', or 'per_serve'. "
+            "For standardized foods, 'per_serve' means a typical serving "
+            "size inferred from nutrition standards (e.g. 330 ml for a cola can)."
+        )
+    )
+    
 class IngredientNutrientRequest(BaseModel):
     dish_name: str
     description: Optional[str] = None
@@ -220,10 +246,19 @@ class IngredientNutrientRequest(BaseModel):
         "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
         "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
     ]
+    serving_size: Optional[WeightField] = Field(
+        default=WeightField(value=1, unit="per_serve"),
+        description=(
+            "Requested portion size for nutrient calculation. "
+            "Examples: 100 g, 300 g, 500 ml, or 'per_serve'. "
+            "If omitted, the system defaults to 100 g of the final dish."
+        ),
+    )
 
 class ExtractAndCalculateNutrient(BaseModel):
     ingredients: IngredientExtractionOutput
     nutrients: NutrientOutput
+    burning_rate: float
 
 class ExtractAndLabel(BaseModel):
     ingredients: IngredientExtractionOutput

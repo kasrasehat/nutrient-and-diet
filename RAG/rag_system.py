@@ -12,6 +12,7 @@ from langchain_community.vectorstores import Chroma
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores.utils import filter_complex_metadata
 from langchain_community.retrievers.bm25 import BM25Retriever
+from logging_config import get_logger
 
 # ---- Added imports for Monta embedder ----
 from typing import Optional
@@ -20,6 +21,8 @@ import sys as _sys
 from pathlib import Path as _Path
 import ast
 from langchain_core.messages import SystemMessage, HumanMessage
+
+logger = get_logger(__name__)
 
 # ---------------- RAG cost tracking ----------------
 
@@ -185,21 +188,21 @@ def load_environment():
             try:
                 result = _load(env_path, override=True)
                 if result:
-                    print(f"✓ Loaded .env from: {env_path}")
+                    logger.info(f"Loaded .env from: {env_path}")
                     env_loaded = True
                     break
                 else:
-                    print(f"⚠️  .env file found at {env_path} but no variables loaded")
+                    logger.warning(f".env file found at {env_path} but no variables loaded")
             except Exception as e:
-                print(f"⚠️  Error loading .env from {env_path}: {e}")
+                logger.warning(f"Error loading .env from {env_path}: {e}")
         else:
-            print(f"🐛 DEBUG: .env not found at: {env_path}")
+            logger.debug(f".env not found at: {env_path}")
 
     if not env_loaded:
-        print("⚠️  No .env file found. Please ensure .env exists with required variables")
-        print("   Expected locations:")
+        logger.warning("No .env file found. Please ensure .env exists with required variables")
+        logger.info("Expected .env locations:")
         for path in possible_env_paths:
-            print(f"   - {path}")
+            logger.info(f"   - {path}")
 
     return env_loaded
 
@@ -241,11 +244,11 @@ def load_rag_config() -> Dict[str, Any]:
                 with p.open("r", encoding="utf-8") as f:
                     data = yaml.safe_load(f) or {}
                     if isinstance(data, dict):
-                        print(f"✓ Loaded RAG config from: {p}")
+                        logger.info(f"Loaded RAG config from: {p}")
                         return data
         except Exception as e:
-            print(f"⚠️  Failed to load config from {p}: {e}")
-    print("⚠️  No RAG config file found; using defaults and environment fallbacks.")
+            logger.warning(f"Failed to load config from {p}: {e}")
+    logger.warning("No RAG config file found; using defaults and environment fallbacks.")
     return {}
 
 # ---------------- Embedding Interfaces ----------------
@@ -256,7 +259,7 @@ class OpenAITextEmbeddings:
         resolved_key = self._resolve_api_key(explicit_key=api_key)
         # Mask the API key for security
         masked_key = resolved_key[:8] + "..." + resolved_key[-4:] if len(resolved_key) > 12 else resolved_key
-        print(f"[OK] OpenAI client initialized with key: {masked_key}")
+        logger.info(f"[OK] OpenAI client initialized with key: {masked_key}")
         self.model_name = model_name
         self.embeddings = OpenAIEmbeddings(
             model=model_name,
@@ -309,7 +312,7 @@ class OpenAITextEmbeddings:
         total_tokens = sum(_estimate_tokens(t) for t in texts)
         cost = _add_rag_embedding_usage(self.model_name, total_tokens)
         if total_tokens > 0:
-            print(
+            logger.info(
                 f"[RAG COST] Embeddings model={self.model_name} "
                 f"tokens={total_tokens} cost_usd={cost:.6f}"
             )
@@ -319,7 +322,7 @@ class OpenAITextEmbeddings:
         tokens = _estimate_tokens(text)
         cost = _add_rag_embedding_usage(self.model_name, tokens)
         if tokens > 0:
-            print(
+            logger.info(
                 f"[RAG COST] Embedding query model={self.model_name} "
                 f"tokens={tokens} cost_usd={cost:.6f}"
             )
@@ -339,7 +342,7 @@ def find_similar_text_via_bm25(state_db: Chroma, text_query: str, k: int = 2):
         metadatas = state_db.get()['metadatas']
 
         if not docs:
-            print("⚠️ No documents found in the database for BM25 search")
+            logger.warning("No documents found in the database for BM25 search")
             return []
 
         # Create BM25 retriever from documents
@@ -384,11 +387,11 @@ def find_similar_text_via_bm25(state_db: Chroma, text_query: str, k: int = 2):
             # })
             results.append(doc)
 
-        print(f"✅ BM25 search found {len(results)} relevant chunks for query: '{text_query}'")
+        logger.info(f"BM25 search found {len(results)} relevant chunks for query: '{text_query}'")
         return results
 
     except Exception as e:
-        print(f"❌ BM25 search failed: {type(e).__name__}: {str(e)}")
+        logger.error(f"BM25 search failed: {type(e).__name__}: {str(e)}")
         return []
 
 
@@ -411,14 +414,14 @@ def retry_with_logging(func_name, func, *args, **kwargs):
 
     for attempt in range(1, max_retries + 1):
         try:
-            print(f"🐛 DEBUG: {func_name} - Attempt {attempt}/{max_retries}")
+            logger.debug(f"{func_name} - Attempt {attempt}/{max_retries}")
             if args:
-                print(f"   Args: {[str(arg)[:100] + '...' if len(str(arg)) > 100 else str(arg) for arg in args]}")
+                logger.debug(f"   Args: {[str(arg)[:100] + '...' if len(str(arg)) > 100 else str(arg) for arg in args]}")
             if kwargs:
-                print(f"   Kwargs: {kwargs}")
+                logger.debug(f"   Kwargs: {kwargs}")
 
             result = func(*args, **kwargs)
-            print(f"✅ DEBUG: {func_name} - Attempt {attempt} succeeded")
+            logger.debug(f"{func_name} - Attempt {attempt} succeeded")
             return result
 
         except Exception as e:
@@ -435,26 +438,26 @@ def retry_with_logging(func_name, func, *args, **kwargs):
             last_error_context = error_context
             last_error = e
 
-            print(f"\n❌ {func_name} - ATTEMPT {attempt} FAILED")
-            print(f"   Error Type: {error_context['error_type']}")
-            print(f"   Error Message: {error_context['error_message']}")
-            print(f"   Function: {error_context['function']}")
-            print(f"   Args Count: {error_context['args_count']}")
-            print(f"   Kwargs Keys: {error_context['kwargs_keys']}")
-            print(f"   Full Traceback:")
+            logger.error(f"{func_name} - ATTEMPT {attempt} FAILED")
+            logger.error(f"   Error Type: {error_context['error_type']}")
+            logger.error(f"   Error Message: {error_context['error_message']}")
+            logger.error(f"   Function: {error_context['function']}")
+            logger.error(f"   Args Count: {error_context['args_count']}")
+            logger.error(f"   Kwargs Keys: {error_context['kwargs_keys']}")
+            logger.error("   Full Traceback:")
             traceback_lines = error_context['traceback'].split('\n')
             for line in traceback_lines:
-                print(f"     {line}")
+                logger.error(f"     {line}")
 
             if attempt == max_retries:
-                print(f"🚫 {func_name} - MAX RETRIES EXCEEDED after {max_retries} attempts")
-                print(f"   Final Error Summary:")
-                print(f"     Type: {error_type}")
-                print(f"     Message: {str(e)}")
-                print(f"     Function: {func_name}")
+                logger.error(f"{func_name} - MAX RETRIES EXCEEDED after {max_retries} attempts")
+                logger.error("   Final Error Summary:")
+                logger.error(f"     Type: {error_type}")
+                logger.error(f"     Message: {str(e)}")
+                logger.error(f"     Function: {func_name}")
                 raise e  # Re-raise the last error
             else:
-                print(f"🔄 {func_name} - RETRYING: Attempt {attempt + 1} in 2 seconds...")
+                logger.info(f"{func_name} - RETRYING: Attempt {attempt + 1} in 2 seconds...")
                 import time
                 time.sleep(2)
                 continue
@@ -578,7 +581,7 @@ def retention_yield_calculation(
     try:
         embedding = embedder.embed_query(query)
     except Exception as e:
-        print(f"❌ embed_query failed in retention_yield_calculation: {e}")
+        logger.error(f"embed_query failed in retention_yield_calculation: {e}")
         return {}, 1.0
 
     k = int(os.getenv("RY_DEFAULT_K", 1))
@@ -596,7 +599,7 @@ def retention_yield_calculation(
                 if parsed is not None and parsed > 0:
                     yield_scalar = float(parsed)
         except Exception as e:
-            print(f"⚠️  yield search failed: {e}")
+            logger.warning(f"yield search failed: {e}")
 
     # Search retention
     retention_map: Dict[str, float] = {}
@@ -608,7 +611,7 @@ def retention_yield_calculation(
                 rmeta = getattr(rd, "metadata", {}) or {}
                 retention_map = _extract_retention_map(rmeta)
         except Exception as e:
-            print(f"⚠️  retention search failed: {e}")
+            logger.warning(f"retention search failed: {e}")
 
     return retention_map, yield_scalar
 
@@ -643,7 +646,7 @@ def retention_yield_calculation_batch(
     queries = []
     indices = []
     for item in items_needing_calc:
-        q = f"{(item['text_query'] or '').strip()}, {(item['cook_type_reference'] or '').strip()}".strip()
+        q = f"{(item['text_query'] or '').strip()}".strip()
         queries.append(q if q else " ")
         indices.append(item["index"])
 
@@ -653,7 +656,7 @@ def retention_yield_calculation_batch(
     try:
         embeddings = embedder.embed_documents(queries)
     except Exception as e:
-        print(f"❌ embed_documents failed in retention_yield_calculation_batch: {e}")
+        logger.error(f"embed_documents failed in retention_yield_calculation_batch: {e}")
         return {idx: ({}, 1.0) for idx in indices}
 
     k = int(os.getenv("RY_DEFAULT_K", 1))
@@ -682,7 +685,7 @@ def retention_yield_calculation_batch(
                     if parsed is not None and parsed > 0:
                         yield_scalar = float(parsed)
             except Exception as e:
-                print(f"⚠️  yield search failed for item {idx}: {e}")
+                logger.warning(f"yield search failed for item {idx}: {e}")
 
         # Search retention
         if retention_db is not None:
@@ -693,7 +696,7 @@ def retention_yield_calculation_batch(
                     rmeta = getattr(rd, "metadata", {}) or {}
                     retention_map = _extract_retention_map(rmeta)
             except Exception as e:
-                print(f"⚠️  retention search failed for item {idx}: {e}")
+                logger.warning(f"retention search failed for item {idx}: {e}")
         
         results[idx] = (retention_map, yield_scalar)
 
@@ -809,8 +812,6 @@ def generate_llm_answer_with_references_batch(
                 # Extract token usage metadata if available
                 d = json.loads(resp.content)
                 d_data_type = d.get("data_type", "")
-                d_ingredient_name = d.get("ingredient_name", "")
-                print(f"Query: {text_queries[q_idx]}----> {d_ingredient_name} ---> Data type: {d_data_type}")
                 in_tok = out_tok = 0
                 usage_meta = getattr(resp, "usage_metadata", None)
                 if isinstance(usage_meta, dict):
@@ -854,14 +855,14 @@ def generate_llm_answer_with_references_batch(
             # After processing all responses, record LLM cost for this batch
             if total_input_tokens or total_output_tokens:
                 batch_cost = _add_rag_llm_usage(chosen_model, total_input_tokens, total_output_tokens)
-                print(
+                logger.info(
                     f"[RAG COST] LLM model={chosen_model} "
                     f"input_tokens={total_input_tokens} output_tokens={total_output_tokens} "
                     f"cost_usd={batch_cost:.6f}"
                 )
 
         except Exception as e:
-            print(f"[ERROR] generate_llm_answer_with_references_batch failed: {e}")
+            logger.error(f"generate_llm_answer_with_references_batch failed: {e}")
             # Fallback will be handled below for missing keys in selections
 
     # Fill missing selections with fallback
@@ -918,9 +919,11 @@ def generate_llm_answer_with_references_batch(
         if not retention_value:
              retention_value = {} # ensure dict
         
+        text = f"********* Query: {query} ----> Retrieved_food: {food_desc} --> whose code is {food_code} and Data type is: {d_data_type} ------>  cook type for reference food is {cook_type_reference} ---------> cook type for retrieved food is: {cook_type_retrieved} ---------> yield is: {yield_value} ------> retention is: {retention_value} -------> nutrient per 100gr for retrieved food is: {results} \n\n"
+        logger.info(text)
         # cache the results in redis
         redis_client = vectordb_state["redis_client"]
-        cached_results = {"full_doc":json.dumps(doc.metadata), "retention_value": json.dumps(retention_value), "yield_value": str(yield_value)}
+        cached_results = {"full_doc":json.dumps(doc.metadata), "retention_value": json.dumps(retention_value), "yield_value": str(yield_value), "cook_type_retrieved": cook_type_retrieved, "cook_type_reference": cook_type_reference}
          # Store query state in Redis hash
         redis_client.hmset(query, cached_results)
 
@@ -1111,7 +1114,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
 
     except Exception as e:
         # Print error details for visibility, then robust fallback
-        print(f"[ERROR] generate_llm_answer_with_references failed: {type(e).__name__}: {e}")
+        logger.error(f"generate_llm_answer_with_references failed: {type(e).__name__}: {e}")
         # Robust fallback: choose first retrieval with heuristic cook_type
         chosen = refs[0]
         cook_type = _heuristic_cook_type(chosen["description"])
@@ -1119,26 +1122,81 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
 
 
 def _heuristic_cook_type(text: str) -> str:
-    """Very simple heuristic to guess cook method from description text."""
+    """
+    Heuristic to guess cook method from a free‑text food description.
+
+    Notes:
+    - Returns short, normalized cook_type labels used elsewhere in the pipeline.
+    - Tries to be order‑aware: more specific / distinctive patterns are checked first.
+    """
     t = (text or "").lower()
-    if any(k in t for k in ["grill", "grilled"]):
+
+    # --- High‑specificity / composite methods first ---
+    # Pan‑boiled (explicit request)
+    if any(k in t for k in ["pan-boiled", "pan boiled", "panboiled"]):
+        return "pan_boiled"
+
+    # Stir‑fry / sauté style
+    if any(k in t for k in ["stir-fry", "stir fry", "stirfried", "saute", "sauté", "sauteed", "wok-fried", "wok fried"]):
+        return "stir_fried"
+
+    # Air‑fryer style
+    if any(k in t for k in ["air-fry", "air fry", "air-fried", "airfried", "air fryer"]):
+        return "air_fried"
+
+    # Pressure / instant‑pot / multicooker
+    if any(k in t for k in ["pressure cook", "pressure-cooked", "instant pot", "instapot", "multi-cooker", "multicooker"]):
+        return "pressure_cooked"
+
+    # Slow‑cook / crockpot
+    if any(k in t for k in ["slow-cook", "slow cook", "slow-cooked", "crockpot", "crock pot"]):
+        return "slow_cooked"
+
+    # Poached
+    if any(k in t for k in ["poach", "poached"]):
+        return "poached"
+
+    # Broiled
+    if any(k in t for k in ["broil", "broiled"]):
+        return "broiled"
+
+    # --- Core cooking methods (with richer synonym lists) ---
+    if any(k in t for k in ["grill", "grilled", "barbecue", "bbq", "chargrilled", "char-grilled"]):
         return "grilled"
-    if any(k in t for k in ["bake", "baked", "oven"]):
+
+    if any(k in t for k in ["bake", "baked", "oven-baked", "oven baked", "roast in oven"]):
         return "baked"
-    if any(k in t for k in ["fry", "fried", "pan-fried", "pan fried"]):
-        return "pan_fried"
-    if any(k in t for k in ["deep fried", "deep-fried"]):
+
+    if any(k in t for k in ["deep fried", "deep-fried", "deepfried", "fried in oil"]):
         return "deep_fried"
-    if any(k in t for k in ["boil", "boiled"]):
+
+    if any(k in t for k in ["fry", "fried", "pan-fried", "pan fried", "shallow-fried", "shallow fried"]):
+        return "pan_fried"
+
+    if any(k in t for k in ["boil", "boiled", "boiling"]):
         return "boiled"
-    if "steam" in t:
+
+    if any(k in t for k in ["steam", "steamed", "steam-cooked", "steam cooked"]):
         return "steamed"
-    if "smoked" in t:
+
+    if any(k in t for k in ["smoke", "smoked", "smokehouse"]):
         return "smoked"
-    if "roast" in t:
+
+    if any(k in t for k in ["roast", "roasted", "oven-roasted", "oven roasted"]):
         return "roasted"
-    if "braise" in t or "braised" in t:
+
+    if any(k in t for k in ["braise", "braised"]):
         return "braised"
+
+    # Generic "cooked" (explicit request) – use when text clearly indicates
+    # that the food is not raw but no specific method is mentioned.
+    if "cooked" in t or "well done" in t or "fully done" in t:
+        return "cooked"
+
+    # If nothing matches, assume raw / uncooked
+    if any(k in t for k in ["raw", "uncooked", "sashimi", "tartare", "carpaccio"]):
+        return "raw"
+
     return "raw"
     
 
@@ -1165,14 +1223,14 @@ def run_query_batch(
         else:
             weights = weights[:len(text_queries)]
 
-    k = int(os.getenv("TEXT_DEFAULT_K", 6))
-    fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 10))
+    k = int(os.getenv("TEXT_DEFAULT_K", 5))
+    fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 8))
 
     # Batch Embedding
     try:
         text_query_embeddings = vectordb_state["text_embedder"].embed_documents([t.strip() for t in text_queries])
     except Exception as e:
-        print(f"❌ Batch embedding failed: {e}")
+        logger.error(f"Batch embedding failed: {e}")
         return [[] for _ in text_queries]
 
     all_results_list = []
@@ -1182,6 +1240,8 @@ def run_query_batch(
     for i, (query, embedding) in enumerate(zip(text_queries, text_query_embeddings)):
         query = query.strip()
         query_results = []
+        if query == "water":
+            continue
         
         # MMR Search
         try:
@@ -1192,24 +1252,24 @@ def run_query_batch(
                 fetch_k
             )
             query_results.extend(res_text_vector)
-            print(f"✅ vecto search found {len(res_text_vector)} relevant chunks for query: '{query}'")
+            logger.info(f"Vector search found {len(res_text_vector)} relevant chunks for query: '{query}'")
         except Exception as e:
-            print(f"⚠️ Vector search failed for '{query}': {e}")
+            logger.warning(f"Vector search failed for '{query}': {e}")
 
         # BM25 Search
-        try:
-            res_text_bm25 = find_similar_text_via_bm25(
-                vectordb_state["text_db"],
-                query,
-                2
-            )
-            query_results.extend(res_text_bm25)
-        except Exception as e:
-            print(f"⚠️ BM25 search failed for '{query}': {e}")
+        # try:
+        #     res_text_bm25 = find_similar_text_via_bm25(
+        #         vectordb_state["text_db"],
+        #         query,
+        #         2
+        #     )
+        #     query_results.extend(res_text_bm25)
+        # except Exception as e:
+        #     logger.warning(f"BM25 search failed for '{query}': {e}")
         
         all_results_list.append(query_results)
 
-    print(f"✅ Batch search completed for {len(text_queries)} queries")
+    logger.info(f"Batch search completed for {len(text_queries)} queries")
     # Batch LLM Selection & Calculation
     nutrient_results_list = generate_llm_answer_with_references_batch(
         vectordb_state, 
@@ -1238,7 +1298,7 @@ def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, wei
         k,
         fetch_k,
     )
-    print(f"✅ Vector-by-embedding search found {len(res_text_vector)} results")
+    logger.info(f"Vector-by-embedding search found {len(res_text_vector)} results")
     all_results = []
     all_results.extend(res_text_vector)
     res_text_bm25 = retry_with_logging(
@@ -1428,6 +1488,8 @@ def query_ingredient_nutrients_batch(
     uncached_weights = []
 
     for ingredient, weight in ingredient_groups.items():
+        if ingredient == "water":
+            continue
         stored_state = redis_client.hgetall(ingredient)
         if stored_state:
             # Parse cached data and reprocess with current weight
@@ -1444,7 +1506,10 @@ def query_ingredient_nutrients_batch(
 
                 # Reapply nutrient calculation logic for cached data
                 results = parse_dicts_string(full_doc['nutrients'])
-
+                cook_type_retrieved = stored_state.get("cook_type_retrieved", "")
+                cook_type_reference = stored_state.get("cook_type_reference", "")
+                text = f"*********Query: {ingredient} ----> Retrieved_food: {full_doc['description']} ---> whose code is {full_doc['fdc_id']} and Data type is: {full_doc['data_type']} ------>  cook type for reference food is {cook_type_reference} ---------> cook type for retrieved food is: {cook_type_retrieved} ---------> yield is: {yield_value} ------> retention is: {retention_value} -------> nutrient per 100gr for retrieved food is: {results} \n\n"
+                logger.info(text)
                 # Apply factors (same logic as in generate_llm_answer_with_references_batch)
                 final_results_for_query = []
                 retention_keys = set(retention_value.keys()) if retention_value else set()
@@ -1462,26 +1527,26 @@ def query_ingredient_nutrients_batch(
                 cached_results[ingredient] = final_results_for_query
 
             except Exception as e:
-                print(f"[WARN] Failed to process cached data for '{ingredient}': {e}")
+                logger.warning(f"Failed to process cached data for '{ingredient}': {e}")
                 uncached_queries.append(ingredient)
                 uncached_weights.append(weight)
         else:
             uncached_queries.append(ingredient)
             uncached_weights.append(weight)
 
-    print(f"[INFO] Cache status: {len(cached_results)} cached, {len(uncached_queries)} to process")
+    logger.info(f"Cache status: {len(cached_results)} cached, {len(uncached_queries)} to process")
 
     # Step 3: Process uncached queries if any
     new_results = {}
     if uncached_queries:
-        print(f"[INFO] Processing {len(uncached_queries)} uncached queries...")
+        logger.info(f"Processing {len(uncached_queries)} uncached queries...")
         batch_results = run_query_batch(state, uncached_queries, weights=uncached_weights)
 
         # Store results in new_results dict
         for query, result in zip(uncached_queries, batch_results):
             new_results[query] = result
     else:
-        print("[OK] All queries served from cache!")
+        logger.info("All queries served from cache!")
 
     # Step 4: Combine results in original order
     final_results = []
@@ -1504,14 +1569,13 @@ if __name__ == "__main__":
     queries = ["7up", "coca", "banana", "mozarella cheese"]
     weights = [100, 200, 150]
         
-    print(f"running batch query for: {queries}")
+    logger.info(f"running batch query for: {queries}")
     batch_results = query_ingredient_nutrients_batch(queries, weights)
     
     for q, res in zip(queries, batch_results):
-        print(f"--- Results for {q} ---")
-        # Print first few nutrients as sample
-        print(json.dumps(res[:5], indent=2))
-        print("...")
+        logger.info(f"--- Results for {q} ---")
+        # Log first few nutrients as sample
+        logger.info(json.dumps(res[:5], indent=2))
 
 
  # allowed = {

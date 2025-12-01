@@ -1,10 +1,16 @@
 import json
 import os
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Literal
+
 import tiktoken
+from pydantic import BaseModel
 from langchain_openai import ChatOpenAI
-from app.models.schemas import IngredientExtractionOutput, IngredientNutrientRequest
+from app.models.schemas import IngredientExtractionOutput, IngredientNutrientRequest, ServeSize
 from RAG.rag_system import get_vectordb_state
+from logging_config import get_logger
+
+
+logger = get_logger(__name__)
 
 # Approximate USD prices per 1M tokens (update to match your account)
 _INGREDIENT_MODEL_PRICING = {
@@ -41,6 +47,117 @@ def _cost_for_ingredient_model(model_name: str, input_tokens: int, output_tokens
     return input_cost + output_cost
 
 
+def find_weight_per_serve(
+    food_name: str,
+    model_name: str = "gpt5-low",
+) -> float:
+    """
+    Use an LLM to estimate a typical per‑serve weight/volume for a food.
+
+    The function returns a single float which represents:
+      - milliliters (ml) for beverages and liquids, or
+      - grams (g) for solids and semi‑solids.
+
+    The caller is responsible for interpreting the unit based on the food
+    (e.g., drinks → ml, snacks/solids → g). If the LLM call fails for any
+    reason, this function falls back to 100.0 (100 g / 100 ml).
+    """
+    name = (food_name or "").strip()
+    if not name:
+        return 100.0
+
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+    if not openai_api_key:
+        logger.warning("[SERVE_LLM] OPENAI_API_KEY not set; falling back to 100.0")
+        return 100.0
+
+    # Use the same alias mapping convention as the ingredient extractor
+    alias_map = {
+        "gpt40": "gpt-4o",
+        "gpt-40": "gpt-4o",
+        "gpt4o": "gpt-4o",
+        "gpt4o-mini": "gpt-4o-mini",
+        "gpt-4o-mini": "gpt-4o-mini",
+        "gpt5-low": "gpt-5",
+        "gpt5-medium": "gpt-5",
+        "gpt5-high": "gpt-5",
+        "gpt5-nano": "gpt-5-nano",
+        "gpt-5-nano": "gpt-5-nano",
+        "gpt5-1": "gpt-5-1",
+    }
+    chosen_model = alias_map.get(model_name, model_name)
+
+    _llm_kwargs = {
+        "model": chosen_model,
+        "temperature": 0,
+        "api_key": openai_api_key,
+    }
+    if chosen_model in ["gpt-5", "gpt-5-1"]:
+        _llm_kwargs["reasoning"] = {"effort": "low"}
+
+    model = ChatOpenAI(**_llm_kwargs)
+
+    system_instructions = """
+    You are an expert nutrition scientist and food technologist.
+    Your task is to estimate a typical *per serving* amount for a single named food or beverage.
+
+    Rules:
+    - Decide whether to report the serving in grams ("g") or milliliters ("ml"):
+    - Use "ml" for beverages and other liquids (soft drinks, juices, milk, smoothies, etc.).
+    - Use "g" for solids and semi-solids (snacks, chocolate bars, chips, nuts, bread, etc.).
+
+    Output format:
+    - Return ONLY a single JSON object with exactly two keys: "value" and "unit".
+    - "value" must be a positive number.
+    - "unit" must be exactly "g" or "ml".
+    - Do NOT include any additional keys, explanations, text, or formatting.
+    """
+
+    prompt = (
+        system_instructions
+        + "\n\n"
+        + f'Food name: "{name}"\n\n'
+        + 'Return JSON: {"value": <number>, "unit": "g" or "ml"}'
+    )
+
+    # Guardrail: enforce JSON schema via structured output
+    structured_model = model.with_structured_output(ServeSize)
+
+    try:
+        # Estimate input tokens & cost
+        input_tokens = _estimate_tokens(prompt, chosen_model)
+
+        result: ServeSize = structured_model.invoke(prompt)
+        value = float(result.value)
+        unit = str(result.unit).strip().lower()
+
+        if unit not in {"g", "ml"} or value <= 0:
+            raise ValueError(f"Invalid serve size response: value={value!r}, unit={unit!r}")
+
+        # Estimate output tokens & compute cost similar to extract_ingredients_direct
+        try:
+            result_json = result.model_dump_json()
+        except Exception:
+            result_json = ""
+        output_tokens = _estimate_tokens(result_json, chosen_model)
+        cost_usd = _cost_for_ingredient_model(chosen_model, input_tokens, output_tokens)
+        cost_message = (
+            f"[COST] ServeSize model={chosen_model} "
+            f"input_tokens={input_tokens} output_tokens={output_tokens} "
+            f"cost_usd={cost_usd:.6f}"
+        )
+        logger.info(cost_message)
+
+        logger.info(f"[SERVE_LLM] {food_name!r} -> {value} {unit}")
+        return value, unit, cost_usd
+    except Exception as e:
+        logger.warning(
+            f"[SERVE_LLM] Failed to infer serving size for {food_name!r}: {e}; "
+            "falling back to 100.0"
+        )
+        return 100.0, "g"
+
+
 def extract_ingredients_direct(
     request: IngredientNutrientRequest,
     model_name: str = "gpt5-low",
@@ -54,10 +171,12 @@ def extract_ingredients_direct(
     It then returns the extracted ingredients and the cost of the model.
     """
     state = get_vectordb_state()
-    redis_client_food = state["redis_client_ingredient"]
-    request_payload = request.model_dump()
+    redis_client_ingredient = state["redis_client_ingredient"]
+    # Exclude weight so that the same dish/description/cuisine_type/source
+    # share a cache entry regardless of requested portion size.
+    request_payload = request.model_dump(exclude={"serving_size"})
     cache_key = json.dumps(request_payload, sort_keys=True)
-    stored_state = redis_client_food.hgetall(cache_key)
+    stored_state = redis_client_ingredient.hgetall(cache_key)
     if stored_state:
         result_raw = stored_state.get("result")
         cost_raw = stored_state.get("cost_usd")
@@ -68,7 +187,7 @@ def extract_ingredients_direct(
         if result_raw and cost_raw:
             cached_output = IngredientExtractionOutput.model_validate_json(result_raw)
             cached_cost = float(cost_raw)
-            print(
+            logger.info(
                 f"[CACHE] IngredientExtraction cache hit for dish={request.dish_name} "
                 f"model={model_name}"
             )
@@ -126,13 +245,20 @@ def extract_ingredients_direct(
 
     # Output must strictly conform to the IngredientExtractionOutput schema.
     # """
+    # Human-readable portion/serving description for the LLM
+    if request.serving_size is not None:
+        portion_desc = f"{request.serving_size.value} {request.serving_size.unit}"
+    else:
+        portion_desc = "per serve"
+
     prompt = f"""
-                You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100 g of the final dish**.
+                You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100 g of the final dish** by default, or per the explicitly requested portion size when provided.
 
                 Input:
                 - Dish Name: {request.dish_name}
                 - Description: {request.description or "N/A"}
                 - Cuisine Type: {request.cuisine_type or "N/A"}
+                - Requested portion size: {portion_desc}
 
                 Your goals:
                 1. First, classify the input into one of two categories:
@@ -163,6 +289,10 @@ def extract_ingredients_direct(
                 - Treat the entire food as a **single ingredient**.
                 - within sub_ingredient decompose it into the base ingredients and the cook method.
                 - Use the dish name itself (normalized only for casing/formatting) as the ingredient name.
+                - When a requested portion size is provided:
+                    - If unit is "per_serve" (or similar), infer a typical serving size from standards for that product (e.g., ~330 ml for a standard cola can) and base the ingredient `amount`/`unit` on that serving.
+                    - If a numeric value and unit are given (e.g., "300 g", "500 ml"), treat the ingredient list as describing exactly that much of the product.
+                - If no portion size is provided, assume 100 g of the product as the base.
                 - Example behavior:
                     - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 100.0, "unit": "g"}}...]}}]
                     - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 65.0, "unit": "g"}}...,]}}]
@@ -172,9 +302,10 @@ def extract_ingredients_direct(
 
                 3. If it is a **recipe-style dish** (category b):
                 - Generate a list of ingredients commonly used in the dish.
-                - For each ingredient, estimate the **amount per 100 g of the final dish** and provide a unit (preferably "g" or "ml" where applicable).
-                - Use the cuisine type and description to infer appropriate ingredients, preparation styles, and (if helpful) cooking methods.
-                - Keep amounts realistic and consistent so that the sum of ingredient amounts is roughly **100 g** of the final dish.
+                - By default, for each ingredient, estimate the **amount per 100 g of the final dish** and provide a unit (preferably "g" or "ml" where applicable).
+                - If a requested portion size is provided for the dish, you may instead treat the ingredient amounts as describing that portion size, while still keeping them internally consistent.
+                - Use the cuisine type, description, and requested portion size (if any) to infer appropriate ingredients, preparation styles, and (if helpful) cooking methods.
+                - Keep amounts realistic and consistent so that the sum of ingredient amounts is roughly **100 g** of the final dish when no explicit portion is given, or roughly equal to the requested portion size otherwise.
                 - The sum of sub-ingredients amounts should be exactly same as the amount of the parent ingredient.
 
                 Normalization rules:
@@ -194,6 +325,7 @@ def extract_ingredients_direct(
                 - For multi-ingredient home-style dishes, focus on **typical recipe composition**, not rare variations.
                 - Use realistic ingredient lists (avoid extremely long or exotic lists unless clearly justified by the dish).
                 - Avoid vague names like "spices" or "seasonings" unless absolutely necessary; prefer explicit ingredients such as "cumin", "black pepper", "paprika", etc., when they are clearly typical.
+                - if there is water in the ingredient list, its cook method is "".
 
                 Output:
                 - Output must strictly conform to the `IngredientExtractionOutput` schema.
@@ -224,9 +356,9 @@ def extract_ingredients_direct(
     cost_message = f"""[COST] IngredientExtraction model={chosen_model}
             input_tokens={input_tokens} output_tokens={output_tokens}
             cost_usd={cost_usd:.6f}"""
-    print(cost_message)
+    logger.info(cost_message)
 
     cached_results = {"result": result_json, "cost_usd": str(cost_usd)}
-    redis_client_food.hmset(cache_key, cached_results)
+    redis_client_ingredient.hmset(cache_key, cached_results)
 
     return result, cost_usd

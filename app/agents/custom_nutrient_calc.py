@@ -9,6 +9,10 @@ from app.models.schemas import (
     SimpleIngredient,
 )
 from RAG.rag_system import query_ingredient_nutrients, query_ingredient_nutrients_batch
+from logging_config import get_logger
+
+
+logger = get_logger(__name__)
 
 
 def _convert_to_grams(amount: float, unit: str) -> float:
@@ -66,7 +70,8 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
     tot_w = sum(temp_weights)
     # we want to calculate the nutrient content for 100g of the dish. but  it can return 1 serve of dish equal to for example 150 g.
     # so we need to multiply the amount of each ingredient by the weight factor to get the nutrient content for 100g of the dish.
-    weight_factor = 100 / tot_w
+    # weight_factor = 100 / tot_w
+    weight_factor = 1
 
     for ing in ingredients:
         name = ing.name
@@ -95,13 +100,6 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
         mapped = _map_results_to_output(dish_name=ing_name, raw_results=raw_res)
         all_nutrient_outputs.append(mapped)
         
-    # Sum them up
-    # We can reuse sum_nutrients logic but calling it directly is easier if we extract the logic
-    # Since sum_nutrients is a tool, we can call the function directly (it is decorated but usually callable as python func too 
-    # depending on the @function_tool implementation. Assuming it wraps the function).
-    # If function_tool returns a wrapper, we might need to call the original function if accessible.
-    # But looking at imports, 'function_tool' likely returns the function with metadata.
-    # Let's assume we can call it. If not, I'll duplicate the sum logic.
     
     # Duplicating sum logic to be safe and self-contained:
     totals: Dict[str, NutrientField] = {}
@@ -109,10 +107,9 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
         for f in (it.nutrients or []):
             name = f.nutrientName
             unit = f.unit
+            value = f.value
             new_name = name + "(" + unit + ")"
-            if name in totals and new_name not in totals:
-                print(f"Warning: There are two different units for {name}. {unit} != {totals[name].unit}")
-            if new_name not in totals:
+            if new_name not in totals and (value > 0.005 or name in ["calories", "energy", "caffeine", "total sugars", "total lipid (fat)"]):
                 totals[new_name] = NutrientField(
                     nutrientName=name,
                     value=round(f.value, 2),
@@ -122,8 +119,12 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
             elif new_name in totals and unit == totals[new_name].unit:
                 totals[new_name].value += round(f.value, 2)
             elif new_name in totals and unit != totals[new_name].unit:
-                 print(f"Warning: Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
+                 logger.warning(f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
             else:
-                print(f"Warning: {new_name} not in totals")
-
-    return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values()))
+                logger.warning(f"{new_name} not in totals")
+    
+    consumed_energy = totals.get("energy(kCal)", 0.0).value
+    MET = 3.5
+    body_weight = 70 # kg
+    burning_rate = consumed_energy * 200 / (MET * body_weight *3.5)
+    return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values())), burning_rate

@@ -8,6 +8,7 @@ from agents import Agent, Runner, Handoff, Tool
 from agents.usage import Usage
 from agents.items import ModelResponse
 from typing import Dict, List, Any
+from logging_config import get_logger
 from app.models.schemas import (
     IngredientExtractionInput,
     IngredientExtractionOutput,
@@ -25,7 +26,7 @@ from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
-from app.agents.custom_ingred_find import extract_ingredients_direct
+from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from RAG.rag_system import get_rag_cost_summary
 import json
 import uvicorn
@@ -33,6 +34,8 @@ from RAG.rag_system import get_vectordb_state
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 from agents import set_tracing_export_api_key
+
+logger = get_logger(__name__)
 
 set_tracing_export_api_key(OPENAI_API_KEY)
 
@@ -91,11 +94,11 @@ async def lifespan(app: FastAPI):
     # Startup
     try:
         from RAG.rag_system import get_vectordb_state
-        print("Pre-loading vector databases...")
+        logger.info("Pre-loading vector databases...")
         state = get_vectordb_state()
-        print(f"Successfully loaded vector databases: {list(state.keys())}")
+        logger.info(f"Successfully loaded vector databases: {list(state.keys())}")
     except Exception as e:
-        print(f"Warning: Failed to pre-load vector databases: {e}")
+        logger.warning(f"Failed to pre-load vector databases: {e}")
         # Don't fail the startup if vector DB loading fails
 
     yield
@@ -317,32 +320,58 @@ async def extract_ingredients_label_diets(input_data: IngredientExtractionInput)
 @app.post("/extract-ingredients-and-calculate-nutrients", response_model=ExtractAndCalculateNutrient)
 async def extract_ingredients_calculate_nutrients(request: IngredientNutrientRequest):
     try:
-        # Step 1: Ingredient extraction
-        # step1 = await Runner.run(
-        #     agent,
-        #     input=json.dumps(request.model_dump(exclude={"source"}))
-        # )
-        # extracted = IngredientExtractionOutput.model_validate(step1.final_output)
+        
+        logger.info(f"Extracting ingredients and calculating nutrients for dish: {request.dish_name} , source: {request.source}, description: {request.description}, cuisine_type: {request.cuisine_type}")
         state = get_vectordb_state()
         redis_client_food = state["redis_client_food"]
-        request_payload = request.model_dump()
+        # Exclude weight so that different requested portion sizes
+        # for the same dish share the same cached base result.
+        request_payload = request.model_dump(exclude={"serving_size"})
         cache_key = json.dumps(request_payload, sort_keys=True)
         stored_state = redis_client_food.hgetall(cache_key)
+        
         if stored_state:
+            cost_usd = 0.0
+            if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
+                inv_weight_factor = request.serving_size.value/100
+            elif request.serving_size.unit == "per_serve":
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt4o-mini")
+                inv_weight_factor = w/100
+            else:
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt4o-mini")
+                inv_weight_factor = w/100
+            
             ingredients = stored_state.get("ingredients")
             cost_raw = stored_state.get("total_cost_usd")
             nutrients = stored_state.get("nutrients")
-            if ingredients and cost_raw and nutrients:
+            burning_rate = stored_state.get("burning_rate")
+            if ingredients and cost_raw and nutrients and burning_rate:
                 extracted = IngredientExtractionOutput.model_validate_json(ingredients)
                 nutrients = NutrientOutput.model_validate_json(nutrients)
                 ingred_cost_usd = float(cost_raw)
-                print(
+                burning_rate = float(burning_rate)
+                # Convert the ingredients and nutrients back to the original amount.
+                for ing in extracted.ingredients:
+                    ing.amount = round(ing.amount * inv_weight_factor, 3)
+                    if ing.sub_ingredients:
+                        for sub_ing in ing.sub_ingredients:
+                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+                        
+                for nutrient in nutrients.nutrients:
+                    nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+                
+                burning_rate = round(burning_rate * inv_weight_factor, 1)
+                total_cost_usd = ingred_cost_usd + cost_usd
+                logger.info(
                     "[CACHE] /extract-ingredients-and-calculate-nutrients HIT "
-                    f"dish={extracted.dish_name!r} total_cost_usd={ingred_cost_usd:.6f}"
+                    f"dish={extracted.dish_name!r} total_cost_usd={total_cost_usd:.6f}"
                 )
+                logger.info("****************************************************************************************************")
+                logger.info("****************************************************************************************************")
                 return ExtractAndCalculateNutrient(
                     ingredients=extracted,
                     nutrients=nutrients,
+                    burning_rate=burning_rate,
                 )
             else:
                 pass
@@ -354,60 +383,55 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         # Step 2: Decompose any composite ingredients
         # flattened_ingredients = await decompose_composite_ingredients(extracted)
         if extracted.ingredients:
-            weight_factor = 100/sum([ing.amount for ing in extracted.ingredients])
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            weight_factor = 100/total_amount
+            inv_weight_factor = 1/weight_factor
+            
             for ing in extracted.ingredients:
                 ing.amount = round(ing.amount * weight_factor, 3)
+                
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * weight_factor, 3)
 
-        # Step 3: Nutrient calculation
-        # nutrient_input = NutrientCalculationInput(
-        #     dish_name=extracted.dish_name,
-        #     source=request.source,
-        #     ingredients=extracted.ingredients
-        # )
-
-        # step3 = await Runner.run(
-        #     nutrient_calc_agent,
-        #     input=nutrient_input.model_dump_json()
-        # )
-        nutrients = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
         
-        
-        # nutrients = NutrientOutput.model_validate(step3.final_output)
-
-        # ---- COST COMPUTATION ----
-        # 1) Agent costs (ingredient extractor + nutrient calculator)
-        # usage_ing = _sum_usage(step1.raw_responses)
-        # cost_ing = _cost_for_model(agent.model, usage_ing)
-
-        # usage_nutr = _sum_usage(step3.raw_responses)
-        # cost_nutr = _cost_for_model(nutrient_calc_agent.model, usage_nutr)
-
-        # 1) Ingredient model cost (approximated inside extract_ingredients_direct)
+        nutrients, burning_rate = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
         total_agent_cost = float(ingred_cost_usd or 0.0)
-        # for c in (cost_ing, cost_nutr):
-        # for c in (cost_ing):
-        # if cost_ing["total_cost"] is not None:
-        #     total_agent_cost += float(cost_ing["total_cost"])
-
+        
         # 2) RAG cost (embeddings + LLM inside rag_system)
         rag_cost = get_rag_cost_summary(reset=True)
         rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
-
         total_cost_usd = total_agent_cost + rag_total
 
-        print(
+        logger.info(
             "[COST] /extract-ingredients-and-calculate-nutrients "
             f"dish={extracted.dish_name!r} "
             f"ingredient_model_cost_usd={total_agent_cost:.6f} "
             f"rag_cost={rag_cost} TOTAL={total_cost_usd:.6f} USD"
         )
-        cached_results = {"ingredients": json.dumps(extracted.model_dump()), "total_cost_usd": str(total_cost_usd), "nutrients": json.dumps(nutrients.model_dump())}
+        # everything will be cached per 100g of the dish.
+        cached_results = {"ingredients": json.dumps(extracted.model_dump()), "total_cost_usd": str(total_cost_usd), "nutrients": json.dumps(nutrients.model_dump()), "burning_rate": str(burning_rate)}
         redis_client_food.hmset(cache_key, cached_results)
+        
+        # Convert the ingredients and nutrients back to the original amount.
+        for ing in extracted.ingredients:
+                ing.amount = round(ing.amount * inv_weight_factor, 3)
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+        
+        for nutrient in nutrients.nutrients:
+            nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+        
+        burning_rate = round(burning_rate * inv_weight_factor, 1)
+        
         # ---- END COST COMPUTATION ----
-
+        logger.info("****************************************************************************************************")
+        logger.info("****************************************************************************************************")
         return ExtractAndCalculateNutrient(
             ingredients=extracted,
             nutrients=nutrients,
+            burning_rate=burning_rate,
             # total_cost_usd=total_cost_usd,
         )
     except Exception as e:
