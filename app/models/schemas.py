@@ -324,3 +324,46 @@ class NutrientFoodIDResponse(BaseModel):
     dish_name: str
     matches: List[IngredientFoodMatch]
 
+
+class SearchFoodRequest(BaseModel):
+    query: str = Field(
+        description="Free-text food name or description to search for in the USDA dataset."
+    )
+    top_k: int = Field(
+        default=20,
+        ge=1,
+        le=50,
+        description="Maximum number of closest matching foods to return (1–50).",
+    )
+    page: int = Field(
+        default=1,
+        ge=1,
+        description="1-based page index over the full food list (page 1 = first page).",
+    )
+    page_size: int = Field(
+        default=5000,
+        ge=1,
+        description="Number of foods per page to consider when searching.",
+    )
+
+
+class FoodSearchResult(BaseModel):
+    description: str = Field(description="Food description as stored in the USDA dataset.")
+    data_type: str = Field(description="USDA data_type for the matched food.")
+    fdc_id: str = Field(description="FDC ID of the matched food as a string.")
+    score: float = Field(description="Similarity score between 0 and 1 (higher is more similar).")
+    page: int = Field(description="1-based page index used for this search.")
+    page_size: int = Field(description="Number of foods per page that were searched.")
+    total_elements: int = Field(
+        description="Total number of foods available in the dataset (before paging)."
+    )
+    total_pages: int = Field(
+        description="Total number of pages for the given page_size over the dataset."
+    )
+
+class SearchFoodResponse(BaseModel):
+    query: str = Field(description="Original search query.")
+    results: List[FoodSearchResult] = Field(
+        description="List of the closest matching foods to the query."
+    )
+    

@@ -1421,6 +1421,18 @@ def get_vectordb_state() -> Dict[str, Any]:
         collection_name="retention",
         embedding_function=embedder,
     )
+    
+    # This file lives in <project_root>/RAG/rag_system.py
+    # so the project root is one level up.
+    project_root = Path(__file__).resolve().parent.parent
+    json_path = project_root / "data" / "search_dataset.json"
+
+    with json_path.open("r", encoding="utf-8") as f:
+        search_dataset = json.load(f)
+   
+    # search_dataset is a dict: { "Food name": {"data_type": ..., "fdc_id": ...}, ... }
+    food_names = list(search_dataset.keys())   # all food names
+    lowercase_food_names = [name.lower() for name in food_names]
 
     _CACHED_STATE = {
                 "text_embedder": embedder,
@@ -1430,6 +1442,9 @@ def get_vectordb_state() -> Dict[str, Any]:
                 "redis_client": redis_client,
                 "redis_client_food": redis_client_food,
                 "redis_client_ingredient": redis_client_ingredient,
+                "search_dataset": search_dataset,
+                "food_names": food_names,
+                "lowercase_food_names": lowercase_food_names,
                      }
     return _CACHED_STATE
 

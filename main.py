@@ -8,6 +8,7 @@ from agents import Agent, Runner, Handoff, Tool
 from agents.usage import Usage
 from agents.items import ModelResponse
 from typing import Dict, List, Any
+from difflib import SequenceMatcher
 from logging_config import get_logger
 from app.models.schemas import (
     IngredientExtractionInput,
@@ -21,6 +22,9 @@ from app.models.schemas import (
     ExtractAndCalculateNutrient,
     ExtractAndLabel,
     ExtractAndLabelAndCalculateNutrient,
+    SearchFoodRequest,
+    SearchFoodResponse,
+    FoodSearchResult,
 )
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
@@ -38,6 +42,13 @@ from agents import set_tracing_export_api_key
 logger = get_logger(__name__)
 
 set_tracing_export_api_key(OPENAI_API_KEY)
+
+
+def _string_similarity(a: str, b: str) -> float:
+    """
+    Compute a simple similarity ratio between two strings using SequenceMatcher.
+    """
+    return SequenceMatcher(None, a, b).ratio()
 
 # -------- Cost computation helpers --------
 
@@ -489,6 +500,101 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Full pipeline failed: {str(e)}")
 
+@app.post("/search-food", response_model=SearchFoodResponse)
+async def search_food(request: SearchFoodRequest) -> SearchFoodResponse:
+    """
+    Find the most similar USDA food descriptions for a given free‑text query.
+    Uses the precomputed search_dataset.json built from food.csv.
+    """
+    try:
+        query = (request.query or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="Query must not be empty.")
+
+        logger.info(f"finding most similar food names for query: {query!r}")
+
+        state = get_vectordb_state()
+        search_dataset = state.get("search_dataset") or {}
+        food_names: List[str] = state.get("food_names") 
+        lowercase_food_names: List[str] = state.get("lowercase_food_names")
+
+        if not search_dataset or not food_names:
+            raise HTTPException(
+                status_code=500,
+                detail="Search dataset is not loaded. Please ensure search_dataset.json exists.",
+            )
+
+        q_lower = query.lower()
+        scored: List[tuple[float, str]] = []
+        total = len(food_names)
+        page = request.page
+        page_size = request.page_size
+
+        # Compute total number of pages over the full dataset
+        total_pages = max(1, (total + page_size - 1) // page_size)
+
+        start_idx = (page - 1) * page_size
+        if start_idx >= total:
+            # No items in this page; return empty result set but still report totals
+            return SearchFoodResponse(
+                query=query,
+                results=[],
+                page=page,
+                page_size=page_size,
+                total_elements=total,
+                total_pages=total_pages,
+            )
+
+        end_idx = min(start_idx + page_size, total)
+        page_food_names = food_names[start_idx:end_idx]
+        page_lowercase_food_names = lowercase_food_names[start_idx:end_idx]
+
+        names = [
+            (name, name_lower)
+            for name, name_lower in zip(page_food_names, page_lowercase_food_names)
+            if q_lower in name_lower
+        ]
+
+        for (name, name_lower) in names:
+            # Base similarity score
+            score = _string_similarity(q_lower, name_lower)
+            scored.append((score, name))
+
+        # Take top_k by similarity
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if request.top_k < len(scored):
+            top = scored[: request.top_k]
+        else:
+            top = scored
+
+        results: List[FoodSearchResult] = []
+        for score, name in top:
+            meta = search_dataset.get(name)
+            if not meta:
+                continue
+            results.append(
+                FoodSearchResult(
+                    description=name,
+                    data_type=str(meta.get("data_type", "")),
+                    fdc_id=str(meta.get("fdc_id", "")),
+                    score=round(float(score), 4),
+                    page=page,
+                    page_size=page_size,
+                    total_elements=total,
+                    total_pages=total_pages,
+                    )
+            )
+
+        return SearchFoodResponse(
+            query=query,
+            results=results,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"/search-food failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/health")
 def health_check():
