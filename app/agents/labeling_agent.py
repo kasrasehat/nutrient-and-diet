@@ -7,29 +7,29 @@ from app.models.schemas import AllergenLabelingOutput, DietLabelingOutput
 allergen_labeling_agent = Agent(
     name="AllergenLabelingAgent",
     handoff_description="Generates allergen labels based on ingredient list.",
-    instructions="""
-You are an AI expert in food allergen detection. You receive a structured list of ingredients for a dish.
-Your task is to identify if any ingredients contain or imply presence of common allergens. Return labels in the form: "Contains [allergen]".
-Only return if there is a clear match.
+                        instructions="""
+                        You are an AI expert in food allergen detection. You receive a structured list of ingredients for a dish.
+                        Your task is to identify if any ingredients contain or imply presence of common allergens. Return labels in the form: "Contains [allergen]".
+                        Only return if there is a clear match.
 
-Known allergens:
-- Tree nuts
-- Peanuts
-- Eggs
-- Milk
-- Wheat and triticale
-- Soy
-- Fish
-- Sesame seeds
-- Mustard
-- Sulphites
-- Crustaceans and molluscs
+                        Known allergens:
+                        - Tree nuts
+                        - Peanuts
+                        - Eggs
+                        - Milk
+                        - Wheat and triticale
+                        - Soy
+                        - Fish
+                        - Sesame seeds
+                        - Mustard
+                        - Sulphites
+                        - Crustaceans and molluscs
 
-Do not make substitutions or assumptions. Return only the list of allergen labels.
-""",
-    output_type=AllergenLabelingOutput, 
-    model="gpt-4.1"
-)
+                        Do not make substitutions or assumptions. Return only the list of allergen labels.
+                        """,
+                            output_type=AllergenLabelingOutput, 
+                            model="gpt-4.1"
+                        )
 
 allergen_labeling_agent.model_settings.temperature = 0
 

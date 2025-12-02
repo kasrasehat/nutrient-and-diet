@@ -87,11 +87,34 @@ class DonenessEnum(str, Enum):
     medium_well = "medium_well"
     well_done = "well_done"    
 
+class WeightField(BaseModel):
+    value: float = Field(
+        description=(
+            "Numeric portion size value, e.g. 100, 300, 500. "
+            "For 'per_serve', this is typically 1.0 (one serving)."
+        )
+    )
+    unit: Literal["g", "ml", "per_serve", None] = Field(
+        description=(
+            "Portion unit, must be one of: 'g', 'ml', or 'per_serve'. "
+            "For standardized foods, 'per_serve' means a typical serving "
+            "size inferred from nutrition standards (e.g. 330 ml for a cola can)."
+        )
+    )
+
 
 class IngredientExtractionInput(BaseModel):
     dish_name: str
     description: Optional[str] = None
     cuisine_type: Optional[str] = None
+    serving_size: Optional[WeightField] = Field(
+        default=WeightField(value=1, unit="per_serve"),
+        description=(
+            "Requested portion size for nutrient calculation. "
+            "Examples: 100 g, 300 g, 500 ml, or 'per_serve'. "
+            "If omitted, the system defaults to 100 g of the final dish."
+        ),
+    )
 
 class SubIngredient(BaseModel):
     name: str = Field(description="Name of the sub-ingredient inside a composite ingredient")
@@ -119,12 +142,19 @@ class Ingredient(BaseModel):
     )
 
 
+class output_serving_size(BaseModel):
+    value: float = Field(description="Numeric portion size value, e.g. 100, 300, 500. For 'per_serve', this is typically 1.0 (one serving).")
+    unit: Literal["g", "ml"]
+
 class IngredientExtractionOutput(BaseModel):
     dish_name: str = Field(description="Name of the food dish")
     ingredients: List[Ingredient] = Field(description="List of ingredients with optional sub-ingredients")
     description: Optional[str] = None
     cuisine_type: Optional[str] = None
 
+class Ingredient_extractor_service_output(BaseModel):
+    ingredients: IngredientExtractionOutput
+    serving_size: output_serving_size
 
  
 class NutrientField(BaseModel):
@@ -187,16 +217,22 @@ class NutrientField(BaseModel):
 class NutrientOutput(BaseModel):
     dish_name: str
     nutrients: List[NutrientField]
+    
 
 # Full Input for when the nutrien agent run independently
 class NutrientCalculationInput(BaseModel):
     dish_name: str
     source: Literal[
         "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
-        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS", None
     ]
     ingredients: List[Ingredient]
 
+
+class NutrientCalculationServiceOutput(BaseModel):
+    nutrients: NutrientOutput
+    burning_rate: float
+    
 
 class FoodLabelingInput(BaseModel):
     dish_name: str
@@ -209,23 +245,10 @@ class FoodLabelingInput(BaseModel):
 class AllergenLabelingOutput(BaseModel):
     allergen_labels: List[str]
 
+
 class DietLabelingOutput(BaseModel):
     diet_labels: List[str]
 
-class WeightField(BaseModel):
-    value: float = Field(
-        description=(
-            "Numeric portion size value, e.g. 100, 300, 500. "
-            "For 'per_serve', this is typically 1.0 (one serving)."
-        )
-    )
-    unit: Literal["g", "ml", "per_serve", None] = Field(
-        description=(
-            "Portion unit, must be one of: 'g', 'ml', or 'per_serve'. "
-            "For standardized foods, 'per_serve' means a typical serving "
-            "size inferred from nutrition standards (e.g. 330 ml for a cola can)."
-        )
-    )
 
 class ServeSize(BaseModel):
     value: Optional[float] = Field(default=1, description="Numeric portion size value, e.g. 100, 300, 500. For 'per_serve', this is typically 1.0 (one serving).")
@@ -255,10 +278,13 @@ class IngredientNutrientRequest(BaseModel):
         ),
     )
 
+    
 class ExtractAndCalculateNutrient(BaseModel):
     ingredients: IngredientExtractionOutput
     nutrients: NutrientOutput
     burning_rate: float
+    serving_size: output_serving_size
+    
 
 class ExtractAndLabel(BaseModel):
     ingredients: IngredientExtractionOutput

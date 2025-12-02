@@ -287,18 +287,19 @@ def extract_ingredients_direct(
                 2. If it is a **standardized / single-item food** (category a):
                 - **Do NOT decompose it** into internal components like water, sugar, chickpeas, oil, etc.
                 - Treat the entire food as a **single ingredient**.
-                - within sub_ingredient decompose it into the base ingredients and the cook method.
+                - it is important within sub_ingredient decompose it into the base ingredients and the cook method.
                 - Use the dish name itself (normalized only for casing/formatting) as the ingredient name.
                 - When a requested portion size is provided:
                     - If unit is "per_serve" (or similar), infer a typical serving size from standards for that product (e.g., ~330 ml for a standard cola can) and base the ingredient `amount`/`unit` on that serving.
                     - If a numeric value and unit are given (e.g., "300 g", "500 ml"), treat the ingredient list as describing exactly that much of the product.
                 - If no portion size is provided, assume 100 g of the product as the base.
                 - Example behavior:
-                    - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 100.0, "unit": "g"}}...]}}]
-                    - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 65.0, "unit": "g"}}...,]}}]
-                    - Dish: "hummus" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "water", "amount": 45.0, "unit": "g"}}...]}}]
+                    - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "suger", "amount": 100.0, "unit": "g"}}...]}}]
+                    - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "carbonated water", "amount": 65.0, "unit": "g"}}...,]}}]
                 - In this case, you are **only mapping the product name**, not reconstructing a recipe.
                 - The ingredient list will usually contain **exactly one ingredient** for such items.
+                - Within sub_ingredient decompose it into the base ingredients and the cook method. for example: "hummus, commercial" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "chickpeas", "amount": 45.0, "unit": "g"}}...]}}]
+                    - "ketchup, commercial" → ingredients: [{{"name": "ketchup", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "tomato", "amount": 45.0, "unit": "g"}}...]}}]
 
                 3. If it is a **recipe-style dish** (category b):
                 - Generate a list of ingredients commonly used in the dish.
@@ -332,11 +333,11 @@ def extract_ingredients_direct(
                 - Ensure that:
                 - `dish_name` is set appropriately.
                 - `ingredients` is a list of ingredient objects with valid `name`, `amount`, and `unit` where possible.
-                - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself.
+                - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself while decomposing it into sub_ingredients.
                 - If the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
 
                 Remember:
-                - The main purpose is to provide a clean mapping from the dish to ingredients per **100 g**, while preserving standardized foods (like 7up and hummus) as atomic single-ingredient items that match nutrient databases.
+                - The main purpose is to provide a clean mapping from the dish to ingredients and mapping ingredients to sub_ingredients, while preserving standardized foods (like 7up and hummus) as atomic single-ingredient items that match nutrient databases, also for these single-ingredient items, you should decompose it into sub_ingredients.
                 """
 
     # Estimate input tokens

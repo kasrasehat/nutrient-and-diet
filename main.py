@@ -25,10 +25,14 @@ from app.models.schemas import (
     SearchFoodRequest,
     SearchFoodResponse,
     FoodSearchResult,
+    output_serving_size,
+    Ingredient_extractor_service_output,
+    NutrientCalculationServiceOutput,
 )
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
+from app.agents.custom_allergen_find import detect_allergens
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from RAG.rag_system import get_rag_cost_summary
@@ -166,90 +170,67 @@ def root():
     return RedirectResponse("/docs")
 
 
-@app.post("/extract-ingredients", response_model=IngredientExtractionOutput)
+@app.post("/extract-ingredients", response_model=Ingredient_extractor_service_output)
 async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
     try:
         # Step 1: Run the ingredient extractor agent
-        extraction_result = await Runner.run(
-            agent,
-            input=json.dumps(input_data.model_dump())
+        # Step 1: Ingredient extraction with custom direct model
+        extracted, ingred_cost_usd = extract_ingredients_direct(
+            input_data, model_name="gpt5-low"
         )
-        extracted = IngredientExtractionOutput.model_validate(extraction_result.final_output)
+        
+        if extracted.ingredients:
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            if input_data.serving_size.unit == "g" or input_data.serving_size.unit == "ml":
+                serving_size = output_serving_size(value=total_amount, unit=input_data.serving_size.unit)
+            elif input_data.serving_size.unit == "per_serve":
+                serving_size = output_serving_size(value=total_amount, unit="g")
 
-        simple_ingredients = []
-        composite_ingredients = []
-
-        # Step 2: Separate simple vs composite ingredients
-        for ing in extracted.ingredients:
-            if ing.sub_ingredients == []:
-                composite_ingredients.append(ing)
-            else:
-                simple_ingredients.append(ing)
-
-        # Step 3: If no composites, return as-is
-        if not composite_ingredients:
-            return extracted
-
-        # Step 4: Prepare decomposer input
-        decomposer_input = {
-            "dish_name": extracted.dish_name,
-            "ingredients": [
-                ing.model_dump(exclude={"sub_ingredients"}) for ing in composite_ingredients
-            ]
-        }
-
-        # Step 5: Run the decomposer
-        decomposition_result = await Runner.run(
-            decomposer,
-            input=json.dumps(decomposer_input)
-        )
-
-        decomposed = IngredientExtractionOutput.model_validate(decomposition_result.final_output)
-
-        # Step 6: Combine simple and decomposed ingredients
-        all_ingredients = simple_ingredients + decomposed.ingredients
-
-        return IngredientExtractionOutput(
-            dish_name=extracted.dish_name,
-            ingredients=all_ingredients
+        return Ingredient_extractor_service_output(
+            ingredients=extracted,
+            serving_size=serving_size
         )
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Extraction or decomposition failed: {str(e)}")
 
     
-
-@app.post("/calculate-nutrients", response_model=NutrientOutput)
+@app.post("/calculate-nutrients", response_model=NutrientCalculationServiceOutput)
 async def calculate_nutrients(input_data: NutrientCalculationInput):
-    try:
-        result = await Runner.run(
-            nutrient_calc_agent,
-            input=input_data.model_dump_json()  
+    try:        
+        logger.info(f"Calculating nutrients for ingredients: {input_data.ingredients}")
+        nutrients, burning_rate = calculate_dish_nutrients(input_data.dish_name, input_data.ingredients)
+        return NutrientCalculationServiceOutput(
+            nutrients=nutrients,
+            burning_rate=burning_rate
         )
-        # Step 2: Validate the agent's output against the expected model
-        validated = NutrientOutput.model_validate(result.final_output)
-
-        # Step 3: Return the validated model (FastAPI will serialize it)
-        return validated
-
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
 
     
 @app.post("/generate-allergen-labels",response_model=AllergenLabelingOutput)
 async def generate_allergen_labels(input_data: FoodLabelingInput):
     try:
-        result = await Runner.run(
-            allergen_labeling_agent,
-            input=input_data.model_dump_json() 
-        )
-         # Validate the agent output
-        validated_output = AllergenLabelingOutput.model_validate(result.final_output)
+        # Collect ingredient names and any sub-ingredient names into a flat list
+        ingredient_names: List[str] = []
+        for ing in input_data.ingredients:
+            if ing.name:
+                ingredient_names.append(ing.name)
+            if ing.sub_ingredients:
+                for sub in ing.sub_ingredients:
+                    if sub.name:
+                        ingredient_names.append(sub.name)
 
-        # Return the structured output (FastAPI will handle serialization)
-        return validated_output
+        # If nothing to analyze, return empty list
+        if not ingredient_names:
+            return AllergenLabelingOutput(allergen_labels=[])
+
+        # Use the rule-based allergen detector
+        detection = detect_allergens(ingredient_names)
+        allergens = detection.get("allergens", [])
+
+        return AllergenLabelingOutput(allergen_labels=allergens)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     
@@ -345,13 +326,17 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
             cost_usd = 0.0
             if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
                 inv_weight_factor = request.serving_size.value/100
+                w = request.serving_size.value
+                serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
             elif request.serving_size.unit == "per_serve":
-                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt4o-mini")
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
                 inv_weight_factor = w/100
+                serving_size = output_serving_size(value=w, unit=unit)
             else:
-                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt4o-mini")
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
                 inv_weight_factor = w/100
-            
+                serving_size = output_serving_size(value=w, unit=unit)
+                
             ingredients = stored_state.get("ingredients")
             cost_raw = stored_state.get("total_cost_usd")
             nutrients = stored_state.get("nutrients")
@@ -383,6 +368,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                     ingredients=extracted,
                     nutrients=nutrients,
                     burning_rate=burning_rate,
+                    serving_size=serving_size,
                 )
             else:
                 pass
@@ -395,6 +381,12 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         # flattened_ingredients = await decompose_composite_ingredients(extracted)
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
+            if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
+                serving_size = output_serving_size(value=total_amount, unit=request.serving_size.unit)
+            elif request.serving_size.unit == "per_serve":
+                serving_size = output_serving_size(value=total_amount, unit="g")
+            
+        
             weight_factor = 100/total_amount
             inv_weight_factor = 1/weight_factor
             
@@ -443,6 +435,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
             ingredients=extracted,
             nutrients=nutrients,
             burning_rate=burning_rate,
+            serving_size=serving_size,
             # total_cost_usd=total_cost_usd,
         )
     except Exception as e:
