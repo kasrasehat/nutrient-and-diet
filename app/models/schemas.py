@@ -378,8 +378,14 @@ class FoodSearchResult(BaseModel):
     data_type: str = Field(description="USDA data_type for the matched food.")
     fdc_id: str = Field(description="FDC ID of the matched food as a string.")
     score: float = Field(description="Similarity score between 0 and 1 (higher is more similar).")
+
+
+class Pagable(BaseModel):
     page: int = Field(description="1-based page index used for this search.")
     page_size: int = Field(description="Number of foods per page that were searched.")
+    found_elements: int = Field(
+        description="Number of results actually returned in this page."
+    )
     total_elements: int = Field(
         description="Total number of foods available in the dataset (before paging)."
     )
@@ -392,4 +398,4 @@ class SearchFoodResponse(BaseModel):
     results: List[FoodSearchResult] = Field(
         description="List of the closest matching foods to the query."
     )
-    
+    pagable: Pagable

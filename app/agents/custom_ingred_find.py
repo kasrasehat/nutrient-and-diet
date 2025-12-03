@@ -15,6 +15,7 @@ logger = get_logger(__name__)
 # Approximate USD prices per 1M tokens (update to match your account)
 _INGREDIENT_MODEL_PRICING = {
     "gpt-4o-mini": {"input_per_million": 0.15, "output_per_million": 0.60},
+    "gpt-4.1": {"input_per_million": 5.0, "output_per_million": 15.0},
     "gpt-4o": {"input_per_million": 5.0, "output_per_million": 15.0},
     "gpt-5": {"input_per_million": 5.0, "output_per_million": 15.0},
     "gpt-5-1": {"input_per_million": 5.0, "output_per_million": 15.0},

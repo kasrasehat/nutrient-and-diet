@@ -174,10 +174,9 @@ def root():
 @app.post("/extract-ingredients", response_model=Ingredient_extractor_service_output)
 async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
     try:
-        # Step 1: Run the ingredient extractor agent
         # Step 1: Ingredient extraction with custom direct model
         extracted, ingred_cost_usd = extract_ingredients_direct(
-            input_data, model_name="gpt5-low"
+            input_data, model_name="gpt-4.1"
         )
         
         if extracted.ingredients:
@@ -239,8 +238,9 @@ async def generate_allergen_labels(input_data: FoodLabelingInput):
 @app.post("/generate-diet-labels",response_model=DietLabelingOutput)
 async def generate_diet_labels(input_data: FoodLabelingInput):
     try:
-        # Use cached-or-LLM diet detection helper
-        return await detect_diets(input_data)
+        # Use cached-or-LLM diet detection helper with cost tracking
+        labels_output, model_cost_usd = await detect_diets(input_data)
+        return DietLabelingOutput(diet_labels=labels_output.diet_labels)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -248,27 +248,40 @@ async def generate_diet_labels(input_data: FoodLabelingInput):
 @app.post("/extract-ingredients-and-label-allergens", response_model=ExtractAndLabel)
 async def extract_ingredients_label_allergens(input_data: IngredientExtractionInput):
     try:
-        # Step 1: Ingredient extraction
-        step1 = await Runner.run(
-            agent,
-            input=json.dumps(input_data.model_dump())
+        # Step 1: Ingredient extraction with custom direct model
+        extracted, ingred_cost_usd = extract_ingredients_direct(
+            input_data, model_name="gpt-4.1"
         )
-        extracted = IngredientExtractionOutput.model_validate(step1.final_output)
+        
+        if extracted.ingredients:
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            if input_data.serving_size.unit == "g" or input_data.serving_size.unit == "ml":
+                serving_size = output_serving_size(value=total_amount, unit=input_data.serving_size.unit)
+            elif input_data.serving_size.unit == "per_serve":
+                serving_size = output_serving_size(value=total_amount, unit="g")
 
-        # Step 2: Decompose any composite ingredients
-        cleaned = await decompose_composite_ingredients(extracted)
+        # Collect ingredient names and any sub-ingredient names into a flat list
+        ingredient_names: List[str] = []
+        for ing in extracted.ingredients:
+            if ing.name:
+                ingredient_names.append(ing.name)
+            if ing.sub_ingredients:
+                for sub in ing.sub_ingredients:
+                    if sub.name:
+                        ingredient_names.append(sub.name)
 
-        # Step 3: Run labeling agent
-        step2 = await Runner.run(
-            allergen_labeling_agent,
-            input=cleaned.model_dump_json()
-        )
-        labels = AllergenLabelingOutput.model_validate(step2.final_output)
+        # If nothing to analyze, return empty list
+        if not ingredient_names:
+            return ExtractAndLabel(ingredients=extracted, allergen_labels=AllergenLabelingOutput(allergen_labels=[]), diet_labels=DietLabelingOutput(diet_labels=[]))
 
-        # Step 4: Return both ingredients and labels
+        # Use the rule-based allergen detector
+        detection = detect_allergens(ingredient_names)
+        allergens = detection.get("allergens", [])
+        
         return ExtractAndLabel(
-            ingredients=cleaned,
-            allergen_labels=labels
+            ingredients=extracted,
+            allergen_labels=AllergenLabelingOutput(allergen_labels=allergens),
+            diet_labels=DietLabelingOutput(diet_labels=[])
         )
 
     except Exception as e:
@@ -277,27 +290,20 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
 @app.post("/extract-ingredients-and-label-diets", response_model=ExtractAndLabel)
 async def extract_ingredients_label_diets(input_data: IngredientExtractionInput):
     try:
-        # Step 1: Ingredient extraction
-        step1 = await Runner.run(
-            agent,
-            input=json.dumps(input_data.model_dump())
+        # Step 1: Ingredient extraction with custom direct model
+        extracted, ingred_cost_usd = extract_ingredients_direct(
+            input_data, model_name="gpt-4.1"
         )
-        extracted = IngredientExtractionOutput.model_validate(step1.final_output)
 
-        # Step 2: Decompose any composite ingredients
-        cleaned = await decompose_composite_ingredients(extracted)
-
-        # Step 3: Run labeling agent
-        step2 = await Runner.run(
-            diet_labeling_agent,
-            input=cleaned.model_dump_json()
-        )
-        labels = DietLabelingOutput.model_validate(step2.final_output)
-
-        # Step 4: Return both ingredients and labels
+        # Use cached-or-LLM diet detection helper with cost tracking
+        labels_output, model_cost_usd = await detect_diets(FoodLabelingInput(dish_name=extracted.dish_name, ingredients=extracted.ingredients))
+        # log total cost
+        logger.info(f"Total cost for diet labeling: {(model_cost_usd + ingred_cost_usd):.6f} USD")
+        
         return ExtractAndLabel(
-            ingredients=cleaned,
-            diet_labels=labels
+            ingredients=extracted,
+            allergen_labels=AllergenLabelingOutput(allergen_labels=[]),
+            diet_labels=DietLabelingOutput(diet_labels=labels_output.diet_labels)
         )
 
     except Exception as e:
@@ -526,10 +532,13 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
             return SearchFoodResponse(
                 query=query,
                 results=[],
-                page=page,
-                page_size=page_size,
-                total_elements=total,
-                total_pages=total_pages,
+                pagable={
+                    "page": page,
+                    "page_size": page_size,
+                    "found_elements": 0,
+                    "total_elements": total,
+                    "total_pages": total_pages,
+                },
             )
 
         end_idx = min(start_idx + page_size, total)
@@ -565,16 +574,19 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
                     data_type=str(meta.get("data_type", "")),
                     fdc_id=str(meta.get("fdc_id", "")),
                     score=round(float(score), 4),
-                    page=page,
-                    page_size=page_size,
-                    total_elements=total,
-                    total_pages=total_pages,
-                    )
+                )
             )
 
         return SearchFoodResponse(
             query=query,
             results=results,
+            pagable={
+                "page": page,
+                "page_size": page_size,
+                "found_elements": len(scored),
+                "total_elements": total,
+                "total_pages": total_pages,
+            },
         )
 
     except HTTPException:
@@ -588,4 +600,4 @@ def health_check():
     return {"status": "healthy"}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8001)
