@@ -35,6 +35,7 @@ from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_age
 from app.agents.custom_allergen_find import detect_allergens
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
+from app.agents.custom_diet_labeling import detect_diets
 from RAG.rag_system import get_rag_cost_summary
 import json
 import uvicorn
@@ -238,15 +239,8 @@ async def generate_allergen_labels(input_data: FoodLabelingInput):
 @app.post("/generate-diet-labels",response_model=DietLabelingOutput)
 async def generate_diet_labels(input_data: FoodLabelingInput):
     try:
-        result = await Runner.run(
-            diet_labeling_agent,
-            input=input_data.model_dump_json() 
-        )
-         # Validate the agent output
-        validated_output = DietLabelingOutput.model_validate(result.final_output)
-
-        # Return the structured output (FastAPI will handle serialization)
-        return validated_output
+        # Use cached-or-LLM diet detection helper
+        return await detect_diets(input_data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -493,8 +487,8 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Full pipeline failed: {str(e)}")
 
-@app.post("/search-food", response_model=SearchFoodResponse)
-async def search_food(request: SearchFoodRequest) -> SearchFoodResponse:
+@app.post("/filter-ingredients", response_model=SearchFoodResponse)
+async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
     """
     Find the most similar USDA food descriptions for a given free‑text query.
     Uses the precomputed search_dataset.json built from food.csv.

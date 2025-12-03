@@ -1370,25 +1370,37 @@ def get_vectordb_state() -> Dict[str, Any]:
             decode_responses=True,
             password=REDIS_PASSWORD
         )
+        
+        redis_client_diet = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=3,
+            decode_responses=True,
+            password=REDIS_PASSWORD
+        )
     else:
         redis_client = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=0,
             decode_responses=True
-        )
-        
+        )        
         redis_client_ingredient = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=1,
             decode_responses=True
-        )
-        
+        )        
         redis_client_food = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=2,
+            decode_responses=True
+        )
+        redis_client_diet = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=3,
             decode_responses=True
         )
 
@@ -1424,8 +1436,8 @@ def get_vectordb_state() -> Dict[str, Any]:
     
     # This file lives in <project_root>/RAG/rag_system.py
     # so the project root is one level up.
-    project_root = Path(__file__).resolve().parent.parent
-    json_path = project_root / "data" / "search_dataset.json"
+    project_root = Path(os.getenv( "DATASET_DIR", "/dataset"))
+    json_path = project_root / "search_dataset.json"
 
     with json_path.open("r", encoding="utf-8") as f:
         search_dataset = json.load(f)
@@ -1442,6 +1454,7 @@ def get_vectordb_state() -> Dict[str, Any]:
                 "redis_client": redis_client,
                 "redis_client_food": redis_client_food,
                 "redis_client_ingredient": redis_client_ingredient,
+                "redis_client_diet": redis_client_diet,
                 "search_dataset": search_dataset,
                 "food_names": food_names,
                 "lowercase_food_names": lowercase_food_names,
