@@ -197,7 +197,7 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
     
 @app.post("/calculate-nutrients", response_model=NutrientCalculationServiceOutput)
 async def calculate_nutrients(input_data: NutrientCalculationInput):
-    try:        
+    try:
         logger.info(f"Calculating nutrients for ingredients: {input_data.ingredients}")
         nutrients, burning_rate = calculate_dish_nutrients(input_data.dish_name, input_data.ingredients)
         return NutrientCalculationServiceOutput(
@@ -336,7 +336,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
                 inv_weight_factor = w/100
                 serving_size = output_serving_size(value=w, unit=unit)
-                
+            
             ingredients = stored_state.get("ingredients")
             cost_raw = stored_state.get("total_cost_usd")
             nutrients = stored_state.get("nutrients")
@@ -372,6 +372,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 )
             else:
                 pass
+        
         # Step 1: Ingredient extraction with custom direct model
         extracted, ingred_cost_usd = extract_ingredients_direct(
             request, model_name="gpt5-low"
@@ -443,51 +444,205 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
     
 @app.post("/extract-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
 async def extract_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
+    """
+    Full pipeline:
+      1) Extract ingredients
+      2) Calculate nutrients
+      3) Detect allergens
+      4) Determine diet compatibility
+    """
     try:
-        # Step 1: Run ingredient extractor
-        step1 = await Runner.run(
-            agent,
-            input=json.dumps(request.model_dump(exclude={"source"}))
-        )
-        extracted = IngredientExtractionOutput.model_validate(step1.final_output)
-
-        # Step 2: Decompose composite ingredients
-        cleaned = await decompose_composite_ingredients(extracted)
-
-        # Step 3: Run food allergen labeling agent
-        step2 = await Runner.run(
-            allergen_labeling_agent,
-            input=cleaned.model_dump_json()
-        )
-        allergenlabels = AllergenLabelingOutput.model_validate(step2.final_output)
-
-        
-        # Step 4: Run food diet labeling agent
-        step3 = await Runner.run(
-            diet_labeling_agent,
-            input=cleaned.model_dump_json()
-        )
-        dietlabels = DietLabelingOutput.model_validate(step3.final_output)
-
-        # Step 5: Run nutrient calculation
-        nutrient_input = NutrientCalculationInput(
-            dish_name=cleaned.dish_name,
-            source=request.source,
-            ingredients=cleaned.ingredients
+        logger.info(
+            "[PIPELINE] Starting full pipeline for dish=%r source=%r description=%r cuisine=%r",
+            request.dish_name,
+            request.source,
+            request.description,
+            request.cuisine_type,
         )
 
-        step4 = await Runner.run(
-            nutrient_calc_agent,
-            input=nutrient_input.model_dump_json()
-        )
-        nutrients = NutrientOutput.model_validate(step4.final_output)
+        state = get_vectordb_state()
+        redis_client_total = state["redis_client_total"]
 
-        # Step 5: Return all results
+        # Exclude weight so that different requested portion sizes
+        # for the same dish share the same cached base result.
+        request_payload = request.model_dump(exclude={"serving_size"})
+        cache_key = json.dumps(request_payload, sort_keys=True)
+        stored_state = redis_client_total.hgetall(cache_key)
+
+        if stored_state:
+            cost_usd = 0.0
+            # Determine scaling factor and serving size from request
+            if request.serving_size.unit in ("g", "ml"):
+                inv_weight_factor = request.serving_size.value / 100
+                w = request.serving_size.value
+                serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
+            elif request.serving_size.unit == "per_serve":
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                inv_weight_factor = w / 100
+                serving_size = output_serving_size(value=w, unit=unit)
+            else:
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                inv_weight_factor = w / 100
+                serving_size = output_serving_size(value=w, unit=unit)
+
+            ingredients_raw = stored_state.get("ingredients")
+            cost_raw = stored_state.get("total_cost_usd")
+            nutrients_raw = stored_state.get("nutrients for 100g")
+            burning_rate_raw = stored_state.get("burning_rate")
+            allergens_raw = stored_state.get("allergen_labels")
+            diet_raw = stored_state.get("diet_labels")
+
+            if (
+                ingredients_raw
+                and cost_raw
+                and nutrients_raw
+                and burning_rate_raw
+                and allergens_raw
+                and diet_raw
+            ):
+                extracted = IngredientExtractionOutput.model_validate_json(ingredients_raw)
+                nutrients = NutrientOutput.model_validate_json(nutrients_raw)
+                ingred_cost_usd = float(cost_raw)
+                burning_rate = float(burning_rate_raw)
+
+                allergen_list = json.loads(allergens_raw)
+                allergen_output = AllergenLabelingOutput(allergen_labels=allergen_list)
+
+                diet_dict = json.loads(diet_raw)
+                diet_output = DietLabelingOutput.model_validate(diet_dict)
+
+                # Scale ingredients and nutrients back to requested amount.
+                for ing in extracted.ingredients:
+                    ing.amount = round(ing.amount * inv_weight_factor, 3)
+                    if ing.sub_ingredients:
+                        for sub_ing in ing.sub_ingredients:
+                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+
+                for nutrient in nutrients.nutrients:
+                    nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+
+                burning_rate = round(burning_rate * inv_weight_factor, 1)
+                total_cost_usd = ingred_cost_usd + cost_usd
+
+                logger.info(
+                    "[CACHE] /extract-ingredients-label-and-calculate-nutrients HIT "
+                    f"dish={extracted.dish_name!r} total_cost_usd={total_cost_usd:.6f}"
+                )
+                logger.info("****************************************************************************************************")
+                logger.info("****************************************************************************************************")
+
+                return ExtractAndLabelAndCalculateNutrient(
+                    ingredients=extracted,
+                    allergen_labels=allergen_output,
+                    diet_labels=diet_output,
+                    nutrients=nutrients,
+                    burning_rate=burning_rate,
+                    serving_size=serving_size,
+                )
+
+        # ---- CACHE MISS: run full pipeline ----
+        # 1) Ingredient extraction
+        extracted, ingred_cost_usd = extract_ingredients_direct(
+            request, model_name="gpt-4.1"
+        )
+           
+        if extracted.ingredients:
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
+                serving_size = output_serving_size(value=total_amount, unit=request.serving_size.unit)
+            elif request.serving_size.unit == "per_serve":
+                serving_size = output_serving_size(value=total_amount, unit="g")
+            else:
+                serving_size = output_serving_size(value=total_amount, unit="g")
+
+            weight_factor = 100/total_amount
+            inv_weight_factor = 1/weight_factor
+            
+            for ing in extracted.ingredients:
+                ing.amount = round(ing.amount * weight_factor, 3)
+                
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * weight_factor, 3)
+    
+        # 2) Nutrient calculation
+        nutrients, burning_rate = calculate_dish_nutrients(
+            extracted.dish_name, extracted.ingredients
+        )
+
+        # 3) Rule-based allergen detection
+        ingredient_names: List[str] = []
+        for ing in extracted.ingredients:
+            if ing.name:
+                ingredient_names.append(ing.name)
+            if ing.sub_ingredients:
+                for sub in ing.sub_ingredients:
+                    if sub.name:
+                        ingredient_names.append(sub.name)
+
+        if ingredient_names:
+            allergen_detection = detect_allergens(ingredient_names)
+            allergen_labels = allergen_detection.get("allergens", [])
+        else:
+            allergen_labels = []
+
+        # 4) Diet labeling via cached detector
+        diet_output, diet_cost_usd = await detect_diets(
+            FoodLabelingInput(
+                dish_name=extracted.dish_name,
+                ingredients=extracted.ingredients,
+            )
+        )
+
+        # ---- COST COMPUTATION (ingredients + diet + RAG) ----
+        total_agent_cost = float(ingred_cost_usd or 0.0) + float(diet_cost_usd or 0.0)
+
+        rag_cost = get_rag_cost_summary(reset=True)
+        rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
+        total_cost_usd = total_agent_cost + rag_total
+
+        logger.info(
+            "[COST] Full pipeline /extract-ingredients-label-and-calculate-nutrients "
+            f"dish={extracted.dish_name!r} "
+            f"ingredient_model_cost_usd={float(ingred_cost_usd or 0.0):.6f} "
+            f"diet_model_cost_usd={float(diet_cost_usd or 0.0):.6f} "
+            f"rag_cost={rag_cost} "
+            f"TOTAL={total_cost_usd:.6f} USD"
+        )
+
+        # Cache results per 100 g of dish
+        try:
+            cached_results = {
+                "ingredients": json.dumps(extracted.model_dump()),
+                "total_cost_usd": str(total_cost_usd),
+                "nutrients for 100g": json.dumps(nutrients.model_dump()),
+                "burning_rate": str(burning_rate),
+                "allergen_labels": json.dumps(allergen_labels),
+                "diet_labels": json.dumps(diet_output.model_dump()),
+            }
+            redis_client_total.hmset(cache_key, cached_results)
+        except Exception as e:
+            logger.warning(f"Redis hmset failed in full pipeline cache: {e}")
+
+        # Scale to requested serve
+        for ing in extracted.ingredients:
+            ing.amount = round(ing.amount * inv_weight_factor, 3)
+            if ing.sub_ingredients:
+                for sub_ing in ing.sub_ingredients:
+                    sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+
+        for nutrient in nutrients.nutrients:
+            nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+
+        burning_rate = round(burning_rate * inv_weight_factor, 1)
+
         return ExtractAndLabelAndCalculateNutrient(
-            ingredients=cleaned,
-            allergen_labels=allergenlabels,
-            diet_labels=dietlabels,
-            nutrients=nutrients
+            ingredients=extracted,
+            allergen_labels=AllergenLabelingOutput(allergen_labels=allergen_labels),
+            diet_labels=diet_output,
+            nutrients=nutrients,
+            burning_rate=burning_rate,
+            serving_size=serving_size,
         )
 
     except Exception as e:
@@ -583,7 +738,7 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
             pagable={
                 "page": page,
                 "page_size": page_size,
-                "found_elements": len(scored),
+                "found_elements": len(results),
                 "total_elements": total,
                 "total_pages": total_pages,
             },

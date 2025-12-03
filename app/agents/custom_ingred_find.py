@@ -248,7 +248,7 @@ def extract_ingredients_direct(
     # """
     # Human-readable portion/serving description for the LLM
     if request.serving_size is not None:
-        portion_desc = f"{request.serving_size.value} {request.serving_size.unit}"
+        portion_desc = f"{request.serving_size.value}{request.serving_size.unit}"
     else:
         portion_desc = "per serve"
 

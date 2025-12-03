@@ -296,6 +296,8 @@ class ExtractAndLabelAndCalculateNutrient(BaseModel):
     allergen_labels: AllergenLabelingOutput
     diet_labels: DietLabelingOutput
     nutrients: NutrientOutput
+    burning_rate: float
+    serving_size: output_serving_size
 
 
 # The folloing two classes has been added for flattening the generated ingredients from the first agent

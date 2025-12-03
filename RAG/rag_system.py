@@ -1353,55 +1353,69 @@ def get_vectordb_state() -> Dict[str, Any]:
             port=REDIS_PORT,
             db=0,
             decode_responses=True,
-            password=REDIS_PASSWORD
+            password=REDIS_PASSWORD,
         )
         redis_client_ingredient = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=1,
             decode_responses=True,
-            password=REDIS_PASSWORD
+            password=REDIS_PASSWORD,
         )
-        
+
         redis_client_food = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=2,
             decode_responses=True,
-            password=REDIS_PASSWORD
+            password=REDIS_PASSWORD,
         )
-        
+
         redis_client_diet = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=3,
             decode_responses=True,
-            password=REDIS_PASSWORD
+            password=REDIS_PASSWORD,
+        )
+
+        redis_client_total = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=4,
+            decode_responses=True,
+            password=REDIS_PASSWORD,
         )
     else:
         redis_client = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=0,
-            decode_responses=True
-        )        
+            decode_responses=True,
+        )
         redis_client_ingredient = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=1,
-            decode_responses=True
-        )        
+            decode_responses=True,
+        )
         redis_client_food = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=2,
-            decode_responses=True
+            decode_responses=True,
         )
         redis_client_diet = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=3,
-            decode_responses=True
+            decode_responses=True,
+        )
+        redis_client_total = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=4,
+            decode_responses=True,
         )
 
     model = os.getenv("RAG_EMBEDDING_MODEL", "text-embedding-3-small")
@@ -1447,18 +1461,19 @@ def get_vectordb_state() -> Dict[str, Any]:
     lowercase_food_names = [name.lower() for name in food_names]
 
     _CACHED_STATE = {
-                "text_embedder": embedder,
-                "text_db": text_db,
-                "yield_db": yield_db,
-                "retention_db": retention_db,
-                "redis_client": redis_client,
-                "redis_client_food": redis_client_food,
-                "redis_client_ingredient": redis_client_ingredient,
-                "redis_client_diet": redis_client_diet,
-                "search_dataset": search_dataset,
-                "food_names": food_names,
-                "lowercase_food_names": lowercase_food_names,
-                     }
+        "text_embedder": embedder,
+        "text_db": text_db,
+        "yield_db": yield_db,
+        "retention_db": retention_db,
+        "redis_client": redis_client,
+        "redis_client_food": redis_client_food,
+        "redis_client_ingredient": redis_client_ingredient,
+        "redis_client_diet": redis_client_diet,
+        "redis_client_total": redis_client_total,
+        "search_dataset": search_dataset,
+        "food_names": food_names,
+        "lowercase_food_names": lowercase_food_names,
+    }
     return _CACHED_STATE
 
 
