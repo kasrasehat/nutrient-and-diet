@@ -357,15 +357,6 @@ class SearchFoodRequest(BaseModel):
     query: str = Field(
         description="Free-text food name or description to search for in the USDA dataset."
     )
-    top_k: int = Field(
-        default=20,
-        ge=1,
-        le=50,
-        description=(
-            "Maximum number of closest matching foods to consider per page (1–50). "
-            "Conceptually equal to page_size."
-        ),
-    )
     page: int = Field(
         default=1,
         ge=1,
@@ -379,8 +370,7 @@ class SearchFoodRequest(BaseModel):
         ge=1,
         le=50,
         description=(
-            "Number of matched foods to return per page (page size). "
-            "Conceptually equal to top_k."
+            "Number of matched foods to return per page (page size)."
         ),
     )
 

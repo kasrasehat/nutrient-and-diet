@@ -658,8 +658,8 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
     - First, find all foods in the dataset that match the query (substring match on the
       lowercased description) and compute a similarity score for each.
     - Sort all matches by similarity (highest first).
-    - Paginate over this sorted list of matches, where `page_size` is conceptually
-      equal to `top_k` and defines how many matches are returned per page.
+    - Paginate over this sorted list of matches, where `page_size` defines how many
+      matches are returned per page.
     - `total_elements` is the total number of matching foods across the whole dataset,
       and `total_pages` is derived from this count and `page_size`.
     """
@@ -683,8 +683,7 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
 
         q_lower = query.lower()
         page = request.page
-        # Enforce the conceptual equality: page_size == top_k
-        page_size = request.page_size or request.top_k
+        page_size = request.page_size
 
         # 1) Find all matching foods across the whole dataset and score them
         scored: List[tuple[float, str]] = []
