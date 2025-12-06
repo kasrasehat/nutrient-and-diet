@@ -361,17 +361,27 @@ class SearchFoodRequest(BaseModel):
         default=20,
         ge=1,
         le=50,
-        description="Maximum number of closest matching foods to return (1–50).",
+        description=(
+            "Maximum number of closest matching foods to consider per page (1–50). "
+            "Conceptually equal to page_size."
+        ),
     )
     page: int = Field(
         default=1,
         ge=1,
-        description="1-based page index over the full food list (page 1 = first page).",
+        description=(
+            "1-based page index over the list of all matches for this query "
+            "(page 1 = first page of matches)."
+        ),
     )
     page_size: int = Field(
-        default=5000,
+        default=20,
         ge=1,
-        description="Number of foods per page to consider when searching.",
+        le=50,
+        description=(
+            "Number of matched foods to return per page (page size). "
+            "Conceptually equal to top_k."
+        ),
     )
 
 
@@ -384,15 +394,22 @@ class FoodSearchResult(BaseModel):
 
 class Pagable(BaseModel):
     page: int = Field(description="1-based page index used for this search.")
-    page_size: int = Field(description="Number of foods per page that were searched.")
+    page_size: int = Field(
+        description="Number of matched foods returned (or attempted) per page."
+    )
     found_elements: int = Field(
         description="Number of results actually returned in this page."
     )
     total_elements: int = Field(
-        description="Total number of foods available in the dataset (before paging)."
+        description=(
+            "Total number of foods matching the query across the entire dataset "
+            "(before paging)."
+        )
     )
     total_pages: int = Field(
-        description="Total number of pages for the given page_size over the dataset."
+        description=(
+            "Total number of pages over all matching foods for the given page_size."
+        )
     )
 
 class SearchFoodResponse(BaseModel):

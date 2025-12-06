@@ -653,6 +653,15 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
     """
     Find the most similar USDA food descriptions for a given free‑text query.
     Uses the precomputed search_dataset.json built from food.csv.
+
+    Semantics:
+    - First, find all foods in the dataset that match the query (substring match on the
+      lowercased description) and compute a similarity score for each.
+    - Sort all matches by similarity (highest first).
+    - Paginate over this sorted list of matches, where `page_size` is conceptually
+      equal to `top_k` and defines how many matches are returned per page.
+    - `total_elements` is the total number of matching foods across the whole dataset,
+      and `total_pages` is derived from this count and `page_size`.
     """
     try:
         query = (request.query or "").strip()
@@ -673,17 +682,21 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
             )
 
         q_lower = query.lower()
-        scored: List[tuple[float, str]] = []
-        total = len(food_names)
         page = request.page
-        page_size = request.page_size
+        # Enforce the conceptual equality: page_size == top_k
+        page_size = request.page_size or request.top_k
 
-        # Compute total number of pages over the full dataset
-        total_pages = max(1, (total + page_size - 1) // page_size)
+        # 1) Find all matching foods across the whole dataset and score them
+        scored: List[tuple[float, str]] = []
+        for name, name_lower in zip(food_names, lowercase_food_names):
+            if q_lower in name_lower:
+                score = _string_similarity(q_lower, name_lower)
+                scored.append((score, name))
 
-        start_idx = (page - 1) * page_size
-        if start_idx >= total:
-            # No items in this page; return empty result set but still report totals
+        total_matches = len(scored)
+
+        # No matches at all
+        if total_matches == 0:
             return SearchFoodResponse(
                 query=query,
                 results=[],
@@ -691,35 +704,37 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
                     "page": page,
                     "page_size": page_size,
                     "found_elements": 0,
-                    "total_elements": total,
+                    "total_elements": 0,
+                    "total_pages": 0,
+                },
+            )
+
+        # 2) Sort all matches by similarity (highest first)
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        # 3) Compute pagination over the full list of matches
+        total_pages = (total_matches + page_size - 1) // page_size
+
+        # If requested page is beyond the available pages, return empty result set
+        if page > total_pages:
+            return SearchFoodResponse(
+                query=query,
+                results=[],
+                pagable={
+                    "page": page,
+                    "page_size": page_size,
+                    "found_elements": 0,
+                    "total_elements": total_matches,
                     "total_pages": total_pages,
                 },
             )
 
-        end_idx = min(start_idx + page_size, total)
-        page_food_names = food_names[start_idx:end_idx]
-        page_lowercase_food_names = lowercase_food_names[start_idx:end_idx]
-
-        names = [
-            (name, name_lower)
-            for name, name_lower in zip(page_food_names, page_lowercase_food_names)
-            if q_lower in name_lower
-        ]
-
-        for (name, name_lower) in names:
-            # Base similarity score
-            score = _string_similarity(q_lower, name_lower)
-            scored.append((score, name))
-
-        # Take top_k by similarity
-        scored.sort(key=lambda x: x[0], reverse=True)
-        if request.top_k < len(scored):
-            top = scored[: request.top_k]
-        else:
-            top = scored
+        start_idx = (page - 1) * page_size
+        end_idx = min(start_idx + page_size, total_matches)
+        page_scored = scored[start_idx:end_idx]
 
         results: List[FoodSearchResult] = []
-        for score, name in top:
+        for score, name in page_scored:
             meta = search_dataset.get(name)
             if not meta:
                 continue
@@ -739,7 +754,7 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
                 "page": page,
                 "page_size": page_size,
                 "found_elements": len(results),
-                "total_elements": total,
+                "total_elements": total_matches,
                 "total_pages": total_pages,
             },
         )
@@ -755,4 +770,4 @@ def health_check():
     return {"status": "healthy"}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
