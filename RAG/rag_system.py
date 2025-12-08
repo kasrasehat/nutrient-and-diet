@@ -896,6 +896,7 @@ def generate_llm_answer_with_references_batch(
     # Finalize Results
     final_output = []
     for q_idx, (query, (idx, food_desc, cook_type_retrieved)) in enumerate(zip(text_queries, [selections[i] for i in range(len(text_queries))])):
+        cook_type_reference = _heuristic_cook_type(query)
         weight = weights[q_idx]
         
         # Check if we have valid refs
@@ -907,6 +908,8 @@ def generate_llm_answer_with_references_batch(
         # We stored full_doc in batch_refs
         # But wait, selection idx is index into batch_refs[q_idx]
         selected_ref = batch_refs[q_idx][idx]
+        food_code = selected_ref["food_code"]
+        d_data_type = selected_ref["data_type"]
         doc = selected_ref["full_doc"]
         results = parse_dicts_string(doc.metadata['nutrients'])
         

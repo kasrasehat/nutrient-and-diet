@@ -23,7 +23,7 @@ def main() -> None:
     port = int(os.getenv("REDIS_PORT", 6379))
     password = os.getenv("REDIS_PASSWORD")
 
-    for db in (0, 1, 2, 3):
+    for db in (0, 1, 2, 3, 4):
         try:
             _flush_db(db, host, port, password)
         except Exception as e:

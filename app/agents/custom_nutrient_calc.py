@@ -1,6 +1,6 @@
 import openai
 from openai import OpenAI
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from agents import Agent, Runner, Handoff, Tool, function_tool
 from app.models.schemas import (
     NutrientOutput,
@@ -46,6 +46,306 @@ def _map_results_to_output(dish_name: str, raw_results: List[Dict]) -> NutrientO
             # Skip items that fail validation after conversion
             continue
     return NutrientOutput(dish_name=dish_name, nutrients=fields)
+
+# ----------------------------
+# 1) Your batch accumulator
+# ----------------------------
+def build_totals_from_batches(all_nutrient_outputs: List[Any]) -> Dict[str, NutrientField]:
+    """
+    Expects each item in all_nutrient_outputs to have:
+      - .nutrients: List[NutrientField]-like objects with
+        nutrientName, value, unit, source
+    Returns:
+      totals dict keyed by 'name(unit)' using ORIGINAL name and unit.
+    """
+    totals: Dict[str, NutrientField] = {}
+
+    for it in all_nutrient_outputs:
+        for f in (getattr(it, "nutrients", None) or []):
+            name = f.nutrientName
+            unit = f.unit
+            value = f.value
+
+            new_name = name + "(" + unit + ")"
+
+            if new_name not in totals:
+                totals[new_name] = NutrientField(
+                    nutrientName=name,
+                    value=round(value, 2),
+                    unit=unit,
+                    source=getattr(f, "source", "USDA"),
+                )
+            elif new_name in totals and unit == totals[new_name].unit:
+                totals[new_name].value += round(value, 2)
+            elif new_name in totals and unit != totals[new_name].unit:
+                logger.warning(
+                    f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}"
+                )
+            else:
+                logger.warning(f"{new_name} not in totals")
+
+    return totals
+
+
+# ----------------------------
+# 2) Rule engine helpers
+# ----------------------------
+def _norm(s: str) -> str:
+    return (s or "").strip().lower()
+
+
+def _unit_norm(u: str) -> str:
+    u = (u or "").strip()
+    # normalize common kcal spellings
+    if u.lower() in {"kcal", "kcalorie", "kcals", "kcalories", "kcal"}:
+        return "kcal"
+    # keep case-insensitive matches elsewhere
+    return u.lower()
+
+
+def _index_totals(totals: Dict[str, NutrientField]) -> Dict[str, Dict[str, NutrientField]]:
+    """
+    Build a fast lookup:
+      idx[name_lower][unit_lower] = NutrientField
+    """
+    idx: Dict[str, Dict[str, NutrientField]] = {}
+    for _, nf in totals.items():
+        n = _norm(nf.nutrientName)
+        u = _unit_norm(nf.unit)
+        idx.setdefault(n, {})[u] = nf
+    return idx
+
+
+def _get_value(idx: Dict[str, Dict[str, NutrientField]],
+               name: str,
+               preferred_unit: Optional[str] = None) -> Optional[NutrientField]:
+    """
+    Returns the NutrientField for a given name and optional unit.
+    """
+    n = _norm(name)
+    if n not in idx:
+        return None
+
+    if preferred_unit:
+        u = _unit_norm(preferred_unit)
+        return idx[n].get(u)
+
+    # if no unit preference, return any unit (stable order not guaranteed)
+    # you can customize priority if needed
+    return next(iter(idx[n].values()), None)
+
+
+def _sum_fields(idx: Dict[str, Dict[str, NutrientField]],
+                names: List[str],
+                preferred_unit: Optional[str] = None) -> Optional[NutrientField]:
+    """
+    Sum a set of nutrient names.
+    If preferred_unit is given, ONLY sums matching that unit.
+    Assumes all values share the same unit when preferred_unit is provided.
+    """
+    total_val = 0.0
+    unit = None
+    source = None
+    found_any = False
+
+    for name in names:
+        nf = _get_value(idx, name, preferred_unit=preferred_unit)
+        if not nf:
+            continue
+        found_any = True
+        total_val += float(nf.value)
+        unit = nf.unit if unit is None else unit
+        source = nf.source if source is None else source
+
+    if not found_any:
+        return None
+
+    return NutrientField(
+        nutrientName="",  # will be overwritten to category label
+        value=round(total_val, 2),
+        unit=unit or (preferred_unit or ""),
+        source=source or "USDA",
+    )
+
+
+# ----------------------------
+# 3) Your category rules
+# ----------------------------
+CATEGORY_RULES = {
+    # Energy -> Calories (kcal only)
+    "Calories": {
+        "mode": "sum",
+        "names": [
+            "energy",
+            "energy (atwater general factors)",
+            "energy (atwater specific factors)",
+        ],
+        "preferred_unit": "kcal",
+    },
+
+    # Macros
+    "Proteins": {"mode": "pick", "name": "protein"},
+    "Carbohydrates": {"mode": "pick", "name": "carbohydrate, by difference"},
+    "Starches": {"mode": "pick", "name": "starch"},
+    "Fibers": {"mode": "pick", "name": "fiber, total dietary"},
+
+    # Sugars
+    "Sugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
+
+    # Cholesterol
+    "Cholesterol": {"mode": "pick", "name": "cholesterol"},
+
+    # Fats (use your exact preferred keys)
+    "Total Fats": {"mode": "pick", "name": "total fat (nlea)"},
+    "Saturated Fats": {"mode": "pick", "name": "fatty acids, total saturated"},
+    "Monounsaturated Fats": {"mode": "pick", "name": "fatty acids, total monounsaturated"},
+    "Polyunsaturated Fats": {"mode": "pick", "name": "fatty acids, total polyunsaturated"},
+    "Trans Fats": {"mode": "pick", "name": "fatty acids, total trans"},
+
+    # Omega groups
+    "Omega-3 Fatty Acids": {
+        "mode": "sum",
+        "names": [
+            "pufa 18:3 n-3 c,c,c (ala)",
+            "pufa 20:5 n-3 (epa)",
+            "pufa 22:6 n-3 (dha)",
+            "pufa 22:5 n-3 (dpa)",
+            "pufa 20:3 n-3",
+        ],
+    },
+    # You listed multiple sources; a single category output implies aggregation,
+    # so we sum them here.
+    "Omega-6 Fatty Acids": {
+        "mode": "sum",
+        "names": [
+            "pufa 18:2 n-6 c,c",
+            "pufa 18:2 n-6 c,c,c",
+            "pufa 20:4",
+            "pufa 20:3 n-6",
+            "pufa 20:2 n-6 c,c",
+        ],
+    },
+
+    # Amino acids
+    "Essential amino acids": {
+        "mode": "sum",
+        "names": [
+            "histidine", "isoleucine", "leucine", "lysine",
+            "methionine", "phenylalanine", "threonine",
+            "tryptophan", "valine",
+        ],
+    },
+    "Non-essential amino acids": {
+        "mode": "sum",
+        "names": [
+            "alanine", "aspartic acid", "cystine", "glutamic acid",
+            "glycine", "proline", "serine", "tyrosine",
+        ],
+    },
+    "Amino acids": {"mode": "pick", "name": "arginine"},
+
+    # Vitamins
+    "Vitamin A": {"mode": "pick", "name": "vitamin a, iu"},
+    "Vitamin B1": {"mode": "pick", "name": "thiamin"},
+    "Vitamin B2": {"mode": "pick", "name": "riboflavin"},
+    "Vitamin B3": {"mode": "pick", "name": "niacin"},
+    "Vitamin B5": {"mode": "pick", "name": "pantothenic acid"},
+    "Vitamin B6": {"mode": "pick", "name": "vitamin b-6"},
+    "Vitamin B12": {"mode": "pick", "name": "vitamin b-12"},
+    "Vitamin B9": {"mode": "pick", "name": "folate, total"},
+    "Vitamin C": {"mode": "pick", "name": "vitamin c, total ascorbic acid"},
+    "Vitamin D": {"mode": "pick", "name": "vitamin d (d2 + d3), international units"},
+    "Vitamin E": {
+        "mode": "sum",
+        "names": [
+            "vitamin e (alpha-tocopherol)",
+            "vitamin e, added",
+            "tocopherol, alpha",
+            "tocopherol, beta",
+            "tocopherol, gamma",
+            "tocopherol, delta",
+            "tocotrienol, alpha",
+            "tocotrienol, beta",
+            "tocotrienol, gamma",
+            "tocotrienol, delta",
+        ],
+    },
+    "Vitamin k1": {
+        "mode": "sum",
+        "names": [
+            "vitamin k (phylloquinone)",
+            "vitamin k (dihydrophylloquinone)",
+        ],
+    },
+    "Vitamin k2": {"mode": "pick", "name": "vitamin k (menaquinone-4)"},
+    "Vitamin B4": {"mode": "sum", "names": ["choline, total", "choline, free"]},
+    "Beta-carotene": {"mode": "pick", "name": "carotene, beta"},
+
+    # Minerals
+    "Calcium": {"mode": "pick", "name": "calcium, ca"},
+    "Iron": {"mode": "pick", "name": "iron, fe"},
+    "Magnesium": {"mode": "pick", "name": "magnesium, mg"},
+    "Potassium": {"mode": "pick", "name": "potassium, k"},
+    "Sodium": {"mode": "pick", "name": "sodium, na"},
+    "Zinc": {"mode": "pick", "name": "zinc, zn"},
+    "Selenium": {"mode": "pick", "name": "selenium, se"},
+    "Phosphorus": {"mode": "pick", "name": "phosphorus, p"},
+    "Copper": {"mode": "pick", "name": "copper, cu"},
+    "Manganese": {"mode": "pick", "name": "manganese, mn"},
+}
+
+
+# ----------------------------
+# 4) Apply rules
+# ----------------------------
+def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[NutrientField]:
+    """
+    Full pipeline:
+      - build totals across batch
+      - index totals
+      - compute your target categories using your rules
+    """
+    totals = build_totals_from_batches(all_nutrient_outputs)
+    idx = _index_totals(totals)
+
+    results: List[NutrientField] = []
+
+    for category, rule in CATEGORY_RULES.items():
+        mode = rule["mode"]
+
+        if mode == "pick":
+            name = rule["name"]
+            nf = _get_value(idx, name)
+            if not nf:
+                continue
+
+            results.append(
+                NutrientField(
+                    nutrientName=category,
+                    value=round(float(nf.value), 2),
+                    unit=nf.unit,
+                    source=nf.source or "USDA",
+                )
+            )
+
+        elif mode == "sum":
+            names = rule["names"]
+            preferred_unit = rule.get("preferred_unit")
+
+            nf_sum = _sum_fields(idx, names, preferred_unit=preferred_unit)
+            if not nf_sum:
+                continue
+
+            nf_sum.nutrientName = category
+            # If preferred_unit specified but not found in any input, unit may be empty.
+            # You can enforce a default here if you want.
+            results.append(nf_sum)
+
+        else:
+            logger.warning(f"Unknown mode '{mode}' for category '{category}'")
+
+    return results
+
 
 
 def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]) -> NutrientOutput:
@@ -100,31 +400,58 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
         mapped = _map_results_to_output(dish_name=ing_name, raw_results=raw_res)
         all_nutrient_outputs.append(mapped)
         
-    
-    # Duplicating sum logic to be safe and self-contained:
-    totals: Dict[str, NutrientField] = {}
-    for it in all_nutrient_outputs:
-        for f in (it.nutrients or []):
-            name = f.nutrientName
-            unit = f.unit
-            value = f.value
-            new_name = name + "(" + unit + ")"
-            if new_name not in totals and (value > 0.005 or name in ["calories", "energy", "caffeine", "total sugars", "total lipid (fat)"]):
-                totals[new_name] = NutrientField(
-                    nutrientName=name,
-                    value=round(f.value, 2),
-                    unit=f.unit,
-                    source=f.source,
-                )
-            elif new_name in totals and unit == totals[new_name].unit:
-                totals[new_name].value += round(f.value, 2)
-            elif new_name in totals and unit != totals[new_name].unit:
-                 logger.warning(f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
-            else:
-                logger.warning(f"{new_name} not in totals")
-    
-    consumed_energy = totals.get("energy(kCal)", 0.0).value
+    # --- keep your existing totals-building loop above as-is if you want ---
+    # (but note: totals won't be used anymore in this option)
+
+    # 1) Build final category-level nutrients using your rules
+    final_nutrients = aggregate_to_target_categories(all_nutrient_outputs)
+
+    # 2) Extract kcal calories safely
+    calories_nf = next(
+        (n for n in final_nutrients
+         if n.nutrientName == "Calories" and (n.unit or "").lower() in {"kcal", "kcalories", "kcalorie"}),
+        None
+    )
+    consumed_energy = float(calories_nf.value) if calories_nf else 0.0
+
+    # 3) Burning-rate (same formula)
     MET = 3.5
-    body_weight = 70 # kg
-    burning_rate = consumed_energy * 200 / (MET * body_weight *3.5)
-    return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values())), burning_rate
+    body_weight = 70  # kg
+    burning_rate = (
+        consumed_energy * 200 / (MET * body_weight * 3.5)
+        if consumed_energy > 0 else 0.0
+    )
+
+    # 4) Return normalized categories instead of raw totals
+    return NutrientOutput(dish_name=dish_name, nutrients=final_nutrients), burning_rate
+
+
+
+    # Duplicating sum logic to be safe and self-contained:
+    # totals: Dict[str, NutrientField] = {}
+    # for it in all_nutrient_outputs:
+    #     for f in (it.nutrients or []):
+    #         name = f.nutrientName
+    #         unit = f.unit
+    #         value = f.value
+    #         new_name = name + "(" + unit + ")"
+    #         if new_name not in totals or (value > 0.005 or name in ["calories", "energy", "caffeine", "total sugars", "total lipid (fat)"]):
+    #             totals[new_name] = NutrientField(
+    #                 nutrientName=name,
+    #                 value=round(f.value, 2),
+    #                 unit=f.unit,
+    #                 source=f.source,
+    #             )
+    #         elif new_name in totals and unit == totals[new_name].unit:
+    #             totals[new_name].value += round(f.value, 2)
+    #         elif new_name in totals and unit != totals[new_name].unit:
+    #              logger.warning(f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
+    #         else:
+    #             logger.warning(f"{new_name} not in totals")
+    
+    # consumed_energy = totals.get("energy(kCal)", 0.0).value
+    # MET = 3.5
+    # body_weight = 70 # kg
+    # burning_rate = consumed_energy * 200 / (MET * body_weight *3.5)
+    # return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values())), burning_rate
+    

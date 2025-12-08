@@ -250,7 +250,7 @@ def extract_ingredients_direct(
     if request.serving_size is not None:
         portion_desc = f"{request.serving_size.value}{request.serving_size.unit}"
     else:
-        portion_desc = "per serve"
+        portion_desc = "per serve for one peraon"
 
     prompt = f"""
                 You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100 g of the final dish** by default, or per the explicitly requested portion size when provided.
@@ -336,6 +336,7 @@ def extract_ingredients_direct(
                 - `ingredients` is a list of ingredient objects with valid `name`, `amount`, and `unit` where possible.
                 - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself while decomposing it into sub_ingredients.
                 - If the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
+                - If the serving size is per serve for one person, then the amount should be the standard amount for one person. for example: "7up, per serve for one person" → serving size: 330 ml or "pizza, per serve for one person" → serving size:
 
                 Remember:
                 - The main purpose is to provide a clean mapping from the dish to ingredients and mapping ingredients to sub_ingredients, while preserving standardized foods (like 7up and hummus) as atomic single-ingredient items that match nutrient databases, also for these single-ingredient items, you should decompose it into sub_ingredients.

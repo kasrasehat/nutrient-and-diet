@@ -268,7 +268,7 @@ class IngredientNutrientRequest(BaseModel):
     source: Literal[
         "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
         "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
-    ]
+    ] = Field(default="USDA", description="Source of the food")
     serving_size: Optional[WeightField] = Field(
         default=WeightField(value=1, unit="per_serve"),
         description=(
