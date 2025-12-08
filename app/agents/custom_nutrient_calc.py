@@ -174,7 +174,7 @@ def _sum_fields(idx: Dict[str, Dict[str, NutrientField]],
 CATEGORY_RULES = {
     # Energy -> Calories (kcal only)
     "Calories": {
-        "mode": "sum",
+        "mode": "priority",
         "names": [
             "energy",
             "energy (atwater general factors)",
@@ -340,6 +340,52 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
             # If preferred_unit specified but not found in any input, unit may be empty.
             # You can enforce a default here if you want.
             results.append(nf_sum)
+        elif mode == "priority":
+            names = rule["names"]
+            preferred_unit = rule.get("preferred_unit")
+            total_val = 0.0
+            unit = None
+            source = None
+            found_any = False
+
+            # For 'priority' we work per ingredient:
+            # for each ingredient output, pick the first available nutrient
+            # from the ordered 'names' list (respecting preferred_unit if given),
+            # then sum those chosen values across all ingredients.
+            for it in all_nutrient_outputs:
+                chosen_nf: Optional[NutrientField] = None
+
+                for cand_name in names:
+                    for nf in getattr(it, "nutrients", []) or []:
+                        if _norm(nf.nutrientName) != _norm(cand_name):
+                            continue
+                        if preferred_unit is not None:
+                            if _unit_norm(nf.unit) != _unit_norm(preferred_unit):
+                                continue
+                        chosen_nf = nf
+                        break
+                    if chosen_nf:
+                        break
+
+                if not chosen_nf:
+                    continue
+
+                found_any = True
+                total_val += float(chosen_nf.value)
+                unit = chosen_nf.unit if unit is None else unit
+                source = chosen_nf.source if source is None else source
+
+            if not found_any:
+                continue
+
+            results.append(
+                NutrientField(
+                    nutrientName=category,
+                    value=round(total_val, 2),
+                    unit=unit or (preferred_unit or ""),
+                    source=source or "USDA",
+                )
+            )
 
         else:
             logger.warning(f"Unknown mode '{mode}' for category '{category}'")

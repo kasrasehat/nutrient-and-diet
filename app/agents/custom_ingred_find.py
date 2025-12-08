@@ -186,7 +186,22 @@ def extract_ingredients_direct(
         if isinstance(cost_raw, bytes):
             cost_raw = cost_raw.decode("utf-8")
         if result_raw and cost_raw:
-            cached_output = IngredientExtractionOutput.model_validate_json(result_raw)
+            result = IngredientExtractionOutput.model_validate_json(result_raw)
+            total_amount = sum([ing.amount for ing in result.ingredients])
+            if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
+                inv_weight_factor = request.serving_size.value/total_amount
+            elif request.serving_size.unit == "per_serve":
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                inv_weight_factor = (request.serving_size.value*w)/total_amount
+            else:
+                inv_weight_factor = find_weight_per_serve(request.dish_name, model_name="gpt5-low")/total_amount
+            for ing in result.ingredients:
+                ing.amount = round(ing.amount * inv_weight_factor, 3)
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+            
+            cached_output = result
             cached_cost = float(cost_raw)
             logger.info(
                 f"[CACHE] IngredientExtraction cache hit for dish={request.dish_name} "
@@ -248,9 +263,9 @@ def extract_ingredients_direct(
     # """
     # Human-readable portion/serving description for the LLM
     if request.serving_size is not None:
-        portion_desc = f"{request.serving_size.value}{request.serving_size.unit}"
+        portion_desc = f"{request.serving_size.value}{request.serving_size.unit} for one person"
     else:
-        portion_desc = "per serve for one peraon"
+        portion_desc = "per serve for one person"
 
     prompt = f"""
                 You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100 g of the final dish** by default, or per the explicitly requested portion size when provided.
@@ -336,7 +351,9 @@ def extract_ingredients_direct(
                 - `ingredients` is a list of ingredient objects with valid `name`, `amount`, and `unit` where possible.
                 - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself while decomposing it into sub_ingredients.
                 - If the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
-                - If the serving size is per serve for one person, then the amount should be the standard amount for one person. for example: "7up, per serve for one person" → serving size: 330 ml or "pizza, per serve for one person" → serving size:
+                - If the serving size is per serve for one person, then the amount should be the standard amount for one person. for example: "7up, per serve for one person" → serving size: 330 ml or "pizza, per serve for one person" → serving size: 300 g
+                - within sub_ingredient decompose it into the very base ingredients and the cook method. for example: "hummus, commercial" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "chickpeas", "amount": 45.0, "unit": "g"}}...]}}]
+                - for ingredients give details about the ingredient in the name. for example: "oil" → can be "vegetable oil" or "olive oil" or "canola oil" or "peanut oil", etc. or you can say "yogurt, plain" or "yogurt, vanilla" or "yogurt, soy", etc.
 
                 Remember:
                 - The main purpose is to provide a clean mapping from the dish to ingredients and mapping ingredients to sub_ingredients, while preserving standardized foods (like 7up and hummus) as atomic single-ingredient items that match nutrient databases, also for these single-ingredient items, you should decompose it into sub_ingredients.
