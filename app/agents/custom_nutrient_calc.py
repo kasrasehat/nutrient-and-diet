@@ -186,7 +186,8 @@ CATEGORY_RULES = {
     # Macros
     "Proteins": {"mode": "pick", "name": "protein"},
     "Carbohydrates": {"mode": "pick", "name": "carbohydrate, by difference"},
-    "Starches": {"mode": "pick", "name": "starch"},
+    
+    # "Starches": {"mode": "pick", "name": "starch"},
     "Fibers": {"mode": "pick", "name": "fiber, total dietary"},
 
     # Sugars
@@ -194,6 +195,9 @@ CATEGORY_RULES = {
 
     # Cholesterol
     "Cholesterol": {"mode": "pick", "name": "cholesterol"},
+    
+    #Caffeine
+    "Caffeine": {"mode": "pick", "name": "caffeine"},
 
     # Fats (use your exact preferred keys)
     "Total Fats": {"mode": "pick", "name": "total fat (nlea)"},
@@ -227,22 +231,22 @@ CATEGORY_RULES = {
     },
 
     # Amino acids
-    "Essential amino acids": {
-        "mode": "sum",
-        "names": [
-            "histidine", "isoleucine", "leucine", "lysine",
-            "methionine", "phenylalanine", "threonine",
-            "tryptophan", "valine",
-        ],
-    },
-    "Non-essential amino acids": {
-        "mode": "sum",
-        "names": [
-            "alanine", "aspartic acid", "cystine", "glutamic acid",
-            "glycine", "proline", "serine", "tyrosine",
-        ],
-    },
-    "Amino acids": {"mode": "pick", "name": "arginine"},
+    # "Essential amino acids": {
+    #     "mode": "sum",
+    #     "names": [
+    #         "histidine", "isoleucine", "leucine", "lysine",
+    #         "methionine", "phenylalanine", "threonine",
+    #         "tryptophan", "valine",
+    #     ],
+    # },
+    # "Non-essential amino acids": {
+    #     "mode": "sum",
+    #     "names": [
+    #         "alanine", "aspartic acid", "cystine", "glutamic acid",
+    #         "glycine", "proline", "serine", "tyrosine",
+    #     ],
+    # },
+    # "Amino acids": {"mode": "pick", "name": "arginine"},
 
     # Vitamins
     "Vitamin A": {"mode": "pick", "name": "vitamin a, iu"},
@@ -279,7 +283,7 @@ CATEGORY_RULES = {
     },
     "Vitamin k2": {"mode": "pick", "name": "vitamin k (menaquinone-4)"},
     "Vitamin B4": {"mode": "sum", "names": ["choline, total", "choline, free"]},
-    "Beta-carotene": {"mode": "pick", "name": "carotene, beta"},
+    # "Beta-carotene": {"mode": "pick", "name": "carotene, beta"},
 
     # Minerals
     "Calcium": {"mode": "pick", "name": "calcium, ca"},
