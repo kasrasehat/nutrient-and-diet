@@ -1389,6 +1389,15 @@ def get_vectordb_state() -> Dict[str, Any]:
             decode_responses=True,
             password=REDIS_PASSWORD,
         )
+
+        # Dedicated DB for serving size cache
+        redis_serving_size = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=5,
+            decode_responses=True,
+            password=REDIS_PASSWORD,
+        )
     else:
         redis_client = redis.Redis(
             host=REDIS_HOST,
@@ -1418,6 +1427,12 @@ def get_vectordb_state() -> Dict[str, Any]:
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=4,
+            decode_responses=True,
+        )
+        redis_serving_size = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=5,
             decode_responses=True,
         )
 
@@ -1473,6 +1488,7 @@ def get_vectordb_state() -> Dict[str, Any]:
         "redis_client_ingredient": redis_client_ingredient,
         "redis_client_diet": redis_client_diet,
         "redis_client_total": redis_client_total,
+        "redis_serving_size": redis_serving_size,
         "search_dataset": search_dataset,
         "food_names": food_names,
         "lowercase_food_names": lowercase_food_names,

@@ -51,7 +51,7 @@ def _cost_for_ingredient_model(model_name: str, input_tokens: int, output_tokens
 def find_weight_per_serve(
     food_name: str,
     model_name: str = "gpt5-low",
-) -> float:
+) -> Tuple[float, str, float]:
     """
     Use an LLM to estimate a typical per‑serve weight/volume for a food.
 
@@ -65,12 +65,47 @@ def find_weight_per_serve(
     """
     name = (food_name or "").strip()
     if not name:
-        return 100.0
+        return 100.0, "g", 0.0
+
+    # Use Redis-based cache keyed only by dish/food name
+    try:
+        state = get_vectordb_state()
+        redis_serving_size = state["redis_serving_size"]
+    except Exception as e:
+        logger.warning(f"[SERVE_LLM] Failed to get redis_serving_size client: {e}")
+        redis_serving_size = None
+
+    cache_key = name
+    if redis_serving_size is not None:
+        try:
+            cached = redis_serving_size.hgetall(cache_key)
+        except Exception as e:
+            logger.warning(f"[SERVE_LLM] Redis hgetall failed for serving size: {e}")
+            cached = {}
+
+        if cached:
+            try:
+                w_str = cached.get("w")
+                unit = cached.get("unit") or "g"
+                cost_str = cached.get("cost_usd", "0.0")
+                if w_str is not None:
+                    w = float(w_str)
+                    cost = float(cost_str or 0.0)
+                    logger.info(
+                        "[SERVE_LLM] Cache hit for %r -> %s %s (cost_usd=%s)",
+                        name,
+                        w,
+                        unit,
+                        cost,
+                    )
+                    return w, unit, cost
+            except Exception as e:
+                logger.warning(f"[SERVE_LLM] Failed to parse cached serving size for {name!r}: {e}")
 
     openai_api_key = os.getenv("OPENAI_API_KEY")
     if not openai_api_key:
         logger.warning("[SERVE_LLM] OPENAI_API_KEY not set; falling back to 100.0")
-        return 100.0
+        return 100.0, "g", 0.0
 
     # Use the same alias mapping convention as the ingredient extractor
     alias_map = {
@@ -150,6 +185,21 @@ def find_weight_per_serve(
         logger.info(cost_message)
 
         logger.info(f"[SERVE_LLM] {food_name!r} -> {value} {unit}")
+
+        # Cache result for future calls
+        if redis_serving_size is not None:
+            try:
+                redis_serving_size.hmset(
+                    cache_key,
+                    {
+                        "w": str(value),
+                        "unit": unit,
+                        "cost_usd": str(cost_usd),
+                    },
+                )
+            except Exception as e:
+                logger.warning(f"[SERVE_LLM] Redis hmset failed for serving size cache: {e}")
+
         return value, unit, cost_usd
     except Exception as e:
         logger.warning(

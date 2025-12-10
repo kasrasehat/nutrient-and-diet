@@ -39,6 +39,8 @@ diet_labeling_agent = Agent(
 You are an AI specialist in food and nutrition. You receive a structured list of ingredients for a food dish.
 
 Your task is to determine which diets the dish is compatible with based strictly on its ingredients.
+reason step by step why a diet is compatible or not compatible with the dish based on its exact ingredients.
+check diet rules strictly onr by one for each diet and do not make any assumptions.
 Return a list of strings in the format: "[Diet]-Friendly".
 
 ### Diet Rules (Strict Enforcement)

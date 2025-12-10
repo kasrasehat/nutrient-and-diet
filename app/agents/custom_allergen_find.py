@@ -178,8 +178,9 @@ def detect_allergens(
 
         for original_ing, ing_norm in normalized_ingredients:
             if ing_norm in norm_keywords:
-                if allergen_id not in detected_allergens:
-                    detected_allergens.add(allergen_id)
+                name = original_ing+ " ("+ allergen_id +")"
+                if name not in detected_allergens:
+                    detected_allergens.add(name)
                     details.append(
                         {
                             "allergen": allergen_id,
