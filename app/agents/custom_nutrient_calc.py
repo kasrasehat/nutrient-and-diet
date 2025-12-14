@@ -467,10 +467,10 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
     # 3) Burning-rate (same formula)
     MET = 3.5
     body_weight = 70  # kg
-    burning_rate = (
+    burning_rate = round((
         consumed_energy * 200 / (MET * body_weight * 3.5)
         if consumed_energy > 0 else 0.0
-    )
+    ), 1)
 
     # 4) Return normalized categories instead of raw totals
     return NutrientOutput(dish_name=dish_name, nutrients=final_nutrients), burning_rate

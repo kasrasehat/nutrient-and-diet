@@ -1445,27 +1445,37 @@ def get_vectordb_state() -> Dict[str, Any]:
     default_text_dir = base_dir / "data" / "vectorDBs" / "chromadb_init_without_branded_food"
     default_yield_dir = base_dir / "data" / "vectorDBs" / "chromadb_yield"
     default_retention_dir = base_dir / "data" / "vectorDBs" / "chromadb_retention"
+    default_portion_dir = base_dir / "data" / "vectorDBs" / "chromadb_portion"
+
 
     text_dir = Path(os.getenv("TEXT_DB_DIR", str(default_text_dir)))
     yield_dir = Path(os.getenv("YIELD_DB_DIR", str(default_yield_dir)))
     retention_dir = Path(os.getenv("RETENTION_DB_DIR", str(default_retention_dir)))
-
+    portion_dir = Path(os.getenv("PORTION_DB_DIR", str(default_portion_dir)))
+    
     text_db = Chroma(
         persist_directory=str(text_dir),
                     collection_name="food_description",
                     embedding_function=embedder,
                 )
+    
     yield_db = Chroma(
         persist_directory=str(yield_dir),
         collection_name="yield",
         embedding_function=embedder,
     )
+    
     retention_db = Chroma(
         persist_directory=str(retention_dir),
         collection_name="retention",
         embedding_function=embedder,
     )
     
+    portion_db = Chroma(
+        persist_directory=str(portion_dir),
+        collection_name="portion",
+        embedding_function=embedder,
+    )
     # This file lives in <project_root>/RAG/rag_system.py
     # so the project root is one level up.
     project_root = Path(os.getenv( "DATASET_DIR", "/dataset"))
@@ -1483,6 +1493,7 @@ def get_vectordb_state() -> Dict[str, Any]:
         "text_db": text_db,
         "yield_db": yield_db,
         "retention_db": retention_db,
+        "portion_db": portion_db,
         "redis_client": redis_client,
         "redis_client_food": redis_client_food,
         "redis_client_ingredient": redis_client_ingredient,

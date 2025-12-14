@@ -142,7 +142,7 @@ def main():
         default="E:/codes_py/ai-services/data/portion.json",
         help="Path to chunks JSON file (expects a list or dict-of-dicts, like portion.json).",
     )
-    ap.add_argument("--db-dir", default="E:/codes_py/ai-services\data/vectorDBs/chromadb_portion", help="Chroma persistence directory.")
+    ap.add_argument("--db-dir", default="E:/codes_py/ai-services/data/vectorDBs/chromadb_portion", help="Chroma persistence directory.")
     ap.add_argument("--collection-name", default="portion", help="Override collection name.")
     ap.add_argument("--index-col", default="food_desc", choices=["Yield Description"],
                     help="Which column to index. If omitted, you will be prompted.")
@@ -165,12 +165,9 @@ def main():
      # Build Documents with page_content = column we embed.
     docs: List[Document] = []
     for i, r in enumerate(rows):
-        if index_col == "Yield Description":
-            val1 = r.get("Yield Description") or ""
-            val1 = val1.strip()
-            val2 = r.get("Preparation Method1") or ""
-            val2 = val2.strip()
-            val = val1 + ", " + val2
+        if index_col == "food_desc":
+            val = r.get("food_desc")
+            
         else:
             val = r.get(index_col) or ""
             val = val.strip()
@@ -182,7 +179,7 @@ def main():
         raw_meta = dict(r)
         raw_meta["_index_col"] = index_col
 
-        # Simplify metadata: keep only simple types; convert lists to comma-separated strings
+        # Simplify metadata: keep only simple types; convert lists/dicts to strings
         meta: Dict[str, Any] = {}
         for k, v in raw_meta.items():
             if isinstance(v, (str, int, float, bool)) or v is None:
@@ -192,7 +189,13 @@ def main():
                     meta[k] = ", ".join(str(x) for x in v)
                 except Exception:
                     continue
-            # Skip dicts and other complex types
+            elif isinstance(v, dict):
+                try:
+                    # Store nested dicts as JSON strings so they are serializable as metadata
+                    meta[k] = json.dumps(v, ensure_ascii=False)
+                except Exception:
+                    continue
+            # Skip other complex types
 
         doc = Document(page_content=page_content, metadata=meta)
         docs.append(doc)

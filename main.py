@@ -199,6 +199,41 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
 async def calculate_nutrients(input_data: NutrientCalculationInput):
     try:
         logger.info(f"Calculating nutrients for ingredients: {input_data.ingredients}")
+
+        # Extract ingredient data for unit conversion
+        ingredient_names = []
+        weights = []
+        units = []
+
+        for ingredient in input_data.ingredients:
+            if ingredient.amount is not None and ingredient.unit is not None:
+                ingredient_names.append(ingredient.name)
+                weights.append(ingredient.amount)
+                units.append(ingredient.unit.value if hasattr(ingredient.unit, 'value') else str(ingredient.unit))
+
+        # Perform unit conversion if there are ingredients with units to convert
+        if ingredient_names and weights and units:
+            from RAG.rag_portion import unit_convertor
+            converted_results, _ = unit_convertor(
+                text_queries=ingredient_names,
+                weights=weights,
+                units=units,
+                k=1,
+                fetch_k=1,
+                model_name="gpt-4o-mini"
+            )
+
+            # Update ingredient amounts with converted values (in grams)
+            for i, ingredient in enumerate(input_data.ingredients):
+                if i < len(converted_results) and converted_results[i]:
+                    # The converted weight should be the last element in the results list
+                    converted_weight = converted_results[i][-1]
+                    if isinstance(converted_weight, (int, float)) and converted_weight > 0:
+                        ingredient.amount = converted_weight
+                        # Update unit to grams since we've converted
+                        from app.models.schemas import UnitEnum
+                        ingredient.unit = UnitEnum.gram
+
         nutrients, burning_rate = calculate_dish_nutrients(input_data.dish_name, input_data.ingredients)
         return NutrientCalculationServiceOutput(
             nutrients=nutrients,

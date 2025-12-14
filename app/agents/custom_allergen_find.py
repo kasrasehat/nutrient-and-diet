@@ -177,8 +177,19 @@ def detect_allergens(
         norm_keywords = [_normalize(k) for k in keywords]
 
         for original_ing, ing_norm in normalized_ingredients:
-            if ing_norm in norm_keywords:
-                name = original_ing+ " ("+ allergen_id +")"
+            # Check if any keyword word exists in the ingredient
+            keyword_found = any(keyword in ing_norm for keyword in norm_keywords)
+
+            # Check if ingredient contains negation words (free, no, without, etc.)
+            negation_words = ["free", "no", "without", "zero", "none", "0", "n0"]
+            has_negation = any(neg_word in ing_norm for neg_word in negation_words)
+
+            if ing_norm in norm_keywords or (keyword_found and not has_negation):
+                if original_ing != allergen_id:
+                    name = "contains " + allergen_id + " ("+ original_ing +")"
+                else:
+                    name = "contains " + allergen_id
+
                 if name not in detected_allergens:
                     detected_allergens.add(name)
                     details.append(
