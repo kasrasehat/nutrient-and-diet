@@ -37,6 +37,7 @@ from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
 from RAG.rag_system import get_rag_cost_summary
+from RAG.rag_portion import get_conversion_factors_for_query
 import json
 import uvicorn
 from RAG.rag_system import get_vectordb_state
@@ -705,6 +706,8 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
 
         logger.info(f"finding most similar food names for query: {query!r}")
 
+        conversion_factors = get_conversion_factors_for_query(query)
+
         state = get_vectordb_state()
         search_dataset = state.get("search_dataset") or {}
         food_names: List[str] = state.get("food_names") 
@@ -733,6 +736,7 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
         if total_matches == 0:
             return SearchFoodResponse(
                 query=query,
+                conversion_factors=conversion_factors,
                 results=[],
                 pagable={
                     "page": page,
@@ -753,6 +757,7 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
         if page > total_pages:
             return SearchFoodResponse(
                 query=query,
+                conversion_factors=conversion_factors,
                 results=[],
                 pagable={
                     "page": page,
@@ -783,6 +788,7 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
 
         return SearchFoodResponse(
             query=query,
+            conversion_factors=conversion_factors,
             results=results,
             pagable={
                 "page": page,

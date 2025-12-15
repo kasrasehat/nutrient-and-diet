@@ -403,6 +403,8 @@ def extract_ingredients_direct(
                 - If the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
                 - If the serving size is per serve for one person, then the amount should be the standard amount for one person. for example: "7up, per serve for one person" → serving size: 330 ml or "pizza, per serve for one person" → serving size: 300 g
                 - within sub_ingredient decompose it into the very base ingredients and the cook method. for example: "hummus, commercial" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "chickpeas", "amount": 45.0, "unit": "g"}}...]}}]
+                - for simple ingredients, you should not decompose it into sub_ingredients. for example: "onion" → ingredients: [{{"name": "onion", "amount": 100.0, "unit": "g"}}...] or black pepper, or flour, etc. if sub_ingredients is same as ingredient name, then set sub_ingredients to null.
+                - when decomposing a composite ingredient, you should not decompose it into nutrients, minerals, vitamins, etc.
                 - for ingredients give details about the ingredient in the name. for example: "oil" → can be "vegetable oil" or "olive oil" or "canola oil" or "peanut oil", etc. or you can say "yogurt, plain" or "yogurt, vanilla" or "yogurt, soy", etc.
 
                 Remember:

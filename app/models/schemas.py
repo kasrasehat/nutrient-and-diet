@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field, model_validator, field_validator
 from enum import Enum
-from typing import List, Optional, Literal
+from typing import Dict, List, Optional, Literal
 
 EXPECTED_UNITS = {
     "Calories": "kCal",
@@ -518,6 +518,10 @@ class Pagable(BaseModel):
 
 class SearchFoodResponse(BaseModel):
     query: str = Field(description="Original search query.")
+    conversion_factors: List[str] = Field(
+        default_factory=list,
+        description="Permitted units and conversion factors for the query.",
+    )
     results: List[FoodSearchResult] = Field(
         description="List of the closest matching foods to the query."
     )
