@@ -228,6 +228,8 @@ def llm_batch_convertor(model_name: str, ingredient_unit_pairs: List[Dict[str, s
       - 1 sachet = 1 gram (approximate)
       - 1 grain = 0.065 grams
     - Use ingredient-specific knowledge for accurate conversions
+    -unusual units: for unusual units, return the most appropriate conversion factor. for example: "pizza" -> 760 grams, "onion" -> ... grams
+    do not return zero for unusual units. try to find the most appropriate conversion factor.
 
     Output format:
     - Return ONLY a JSON object with exactly one key: "factor"
