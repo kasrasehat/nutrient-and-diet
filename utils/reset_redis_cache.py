@@ -24,7 +24,7 @@ def main() -> None:
     password = os.getenv("REDIS_PASSWORD")
 
     # Flush all Redis DBs used by the app, including serving-size cache (db=5)
-    for db in (0, 1, 2, 3, 4, 5):
+    for db in (0, 1, 2, 3, 4, 5, 6):
         try:
             _flush_db(db, host, port, password)
         except Exception as e:

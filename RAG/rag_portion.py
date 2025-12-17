@@ -425,18 +425,18 @@ def get_conversion_factors_for_query(
     query: str,
     k: Optional[int] = None,
     fetch_k: Optional[int] = None,
-) -> Dict[str, float]:
+) -> List[str]:
     """
-    Return the conversion factors (grams per unit) for a single ingredient query.
+    Return the available unit keys (conversion factors are stored internally) for a single ingredient query.
 
     This uses the same `portion_db` vector search as `unit_convertor` and reads the
     `conversion_factors` JSON stored in the top match's metadata.
 
-    If anything fails (no query, no results, missing metadata, parse errors), returns {}.
+    If anything fails (no query, no results, missing metadata, parse errors), returns [].
     """
     q = (query or "").strip()
     if not q:
-        return {}
+        return []
 
     vectordb_state = get_vectordb_state()
 
@@ -450,7 +450,7 @@ def get_conversion_factors_for_query(
         embedding = vectordb_state["text_embedder"].embed_documents([q])[0]
     except Exception as e:
         logger.warning(f"[GET_CONVERSION_FACTORS] Embedding failed for {q!r}: {e}")
-        return {}
+        return []
 
     # Vector search + metadata parsing
     try:
@@ -461,16 +461,16 @@ def get_conversion_factors_for_query(
             int(fetch_k),
         )
         if not res_text_vector:
-            return {}
+            return []
 
         meta = getattr(res_text_vector[0], "metadata", None) or {}
         raw_factors = meta.get("conversion_factors")
         if not raw_factors:
-            return {}
+            return []
 
         parsed = json.loads(raw_factors) if isinstance(raw_factors, str) else raw_factors
         if not isinstance(parsed, dict):
-            return {}
+            return []
 
         # Normalize to Dict[str, float]
         normalized: Dict[str, float] = {}
@@ -480,11 +480,79 @@ def get_conversion_factors_for_query(
             except Exception:
                 continue
 
-        return list(normalized.keys())  
+        return list(normalized.keys())
 
     except Exception as e:
         logger.warning(f"[GET_CONVERSION_FACTORS] Vector search/parse failed for {q!r}: {e}")
-        return {}
+        return []
+
+
+def get_conversion_factors_for_query_with_match(
+    query: str,
+    k: Optional[int] = None,
+    fetch_k: Optional[int] = None,
+) -> tuple[Optional[str], List[str]]:
+    """
+    Return (matched_food_description, conversion_factor_units) for a single ingredient query.
+
+    - matched_food_description: the `page_content` (food_desc) of the top portion_db match (or None).
+    - conversion_factor_units: list of available unit keys from that match's metadata.
+
+    If anything fails, returns (None, []).
+    """
+    q = (query or "").strip()
+    if not q:
+        return (None, [])
+
+    vectordb_state = get_vectordb_state()
+
+    if k is None:
+        k = int(os.getenv("TEXT_DEFAULT_K", 1))
+    if fetch_k is None:
+        fetch_k = int(os.getenv("TEXT_DEFAULT_FETCH_K", 1))
+
+    try:
+        embedding = vectordb_state["text_embedder"].embed_documents([q])[0]
+    except Exception as e:
+        logger.warning(f"[GET_CONVERSION_FACTORS_WITH_MATCH] Embedding failed for {q!r}: {e}")
+        return (None, [])
+
+    try:
+        res_text_vector = _mmr_search_by_vector(
+            vectordb_state["portion_db"],
+            embedding,
+            int(k),
+            int(fetch_k),
+        )
+        if not res_text_vector:
+            return (None, [])
+
+        top = res_text_vector[0]
+        matched_name = getattr(top, "page_content", None) or None
+        meta = getattr(top, "metadata", None) or {}
+
+        raw_factors = meta.get("conversion_factors")
+        if not raw_factors:
+            return (matched_name, [])
+
+        parsed = json.loads(raw_factors) if isinstance(raw_factors, str) else raw_factors
+        if not isinstance(parsed, dict):
+            return (matched_name, [])
+
+        normalized: Dict[str, float] = {}
+        for unit, factor in parsed.items():
+            try:
+                normalized[str(unit)] = float(factor)
+            except Exception:
+                continue
+
+        return (matched_name, list(normalized.keys()))
+
+    except Exception as e:
+        logger.warning(
+            f"[GET_CONVERSION_FACTORS_WITH_MATCH] Vector search/parse failed for {q!r}: {e}"
+        )
+        return (None, [])
 
 
 if __name__ == "__main__":

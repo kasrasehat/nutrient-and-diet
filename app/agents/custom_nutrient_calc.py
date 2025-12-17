@@ -71,12 +71,12 @@ def build_totals_from_batches(all_nutrient_outputs: List[Any]) -> Dict[str, Nutr
             if new_name not in totals:
                 totals[new_name] = NutrientField(
                     nutrientName=name,
-                    value=round(value, 2),
+                    value=round(value, 3),
                     unit=unit,
                     source=getattr(f, "source", "USDA"),
                 )
             elif new_name in totals and unit == totals[new_name].unit:
-                totals[new_name].value += round(value, 2)
+                totals[new_name].value += round(value, 3)
             elif new_name in totals and unit != totals[new_name].unit:
                 logger.warning(
                     f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}"
@@ -326,7 +326,7 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
             results.append(
                 NutrientField(
                     nutrientName=category,
-                    value=round(float(nf.value), 2),
+                    value=round(float(nf.value), 3),
                     unit=nf.unit,
                     source=nf.source or "USDA",
                 )
@@ -385,7 +385,7 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
             results.append(
                 NutrientField(
                     nutrientName=category,
-                    value=round(total_val, 2),
+                    value=round(total_val, 3),
                     unit=unit or (preferred_unit or ""),
                     source=source or "USDA",
                 )

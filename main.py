@@ -24,10 +24,14 @@ from app.models.schemas import (
     ExtractAndLabelAndCalculateNutrient,
     SearchFoodRequest,
     SearchFoodResponse,
+    ConversionFactorsRequest,
+    ConversionFactorsResponse,
     FoodSearchResult,
     output_serving_size,
     Ingredient_extractor_service_output,
     NutrientCalculationServiceOutput,
+    RecipeGenerationInput,
+    RecipeGenerationServiceOutput,
 )
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
@@ -36,8 +40,9 @@ from app.agents.custom_allergen_find import detect_allergens
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
+from app.agents.custom_recipe import recipe_generator, RecipeGeneratorRequest
 from RAG.rag_system import get_rag_cost_summary
-from RAG.rag_portion import get_conversion_factors_for_query
+from RAG.rag_portion import get_conversion_factors_for_query_with_match
 import json
 import uvicorn
 from RAG.rag_system import get_vectordb_state
@@ -194,6 +199,53 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Extraction or decomposition failed: {str(e)}")
+
+
+@app.post("/generate-recipe", response_model=RecipeGenerationServiceOutput)
+async def generate_recipe(input_data: IngredientExtractionInput):
+    """
+    1) Extract ingredients from dish metadata (same input shape as /extract-ingredients)
+    2) Generate a recipe from the extracted ingredients + dish metadata
+    3) Return recipe + total cost (ingredient extraction + recipe generation)
+    """
+    try:
+        extracted, ingred_cost_usd = extract_ingredients_direct(
+            input_data, model_name="gpt-4.1"
+        )
+        
+        if extracted.ingredients:
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            if input_data.serving_size.unit == "g" or input_data.serving_size.unit == "ml":
+                serving_size = {"value": total_amount, "unit": input_data.serving_size.unit}
+            elif input_data.serving_size.unit == "per_serve":
+                serving_size = {"value":total_amount, "unit":"g"}
+
+        req = RecipeGeneratorRequest(
+            dish_name=input_data.dish_name,
+            description=input_data.description,
+            cuisine_type=input_data.cuisine_type,
+            serving_size=serving_size,
+            ingredients=extracted.ingredients or [],
+        )
+        
+        model_name = "gpt5-low"
+        recipe_output, recipe_cost_usd = recipe_generator(
+            req, model_name=model_name
+        )
+
+        total_cost_usd = float(ingred_cost_usd or 0.0) + float(recipe_cost_usd or 0.0)
+        logger.info(
+            f"[COST] /generate-recipe dish={input_data.dish_name!r} "
+            f"ingredient_cost_usd={float(ingred_cost_usd or 0.0):.6f} "
+            f"recipe_cost_usd={float(recipe_cost_usd or 0.0):.6f} "
+            f"TOTAL={total_cost_usd:.6f} USD"
+        )
+
+        return RecipeGenerationServiceOutput(
+            recipe_output=recipe_output,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
     
 @app.post("/calculate-nutrients", response_model=NutrientCalculationServiceOutput)
@@ -706,8 +758,6 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
 
         logger.info(f"finding most similar food names for query: {query!r}")
 
-        conversion_factors = get_conversion_factors_for_query(query)
-
         state = get_vectordb_state()
         search_dataset = state.get("search_dataset") or {}
         food_names: List[str] = state.get("food_names") 
@@ -736,7 +786,6 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
         if total_matches == 0:
             return SearchFoodResponse(
                 query=query,
-                conversion_factors=conversion_factors,
                 results=[],
                 pagable={
                     "page": page,
@@ -757,7 +806,6 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
         if page > total_pages:
             return SearchFoodResponse(
                 query=query,
-                conversion_factors=conversion_factors,
                 results=[],
                 pagable={
                     "page": page,
@@ -788,7 +836,6 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
 
         return SearchFoodResponse(
             query=query,
-            conversion_factors=conversion_factors,
             results=results,
             pagable={
                 "page": page,
@@ -804,6 +851,22 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
     except Exception as e:
         logger.error(f"/search-food failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/conversion-factors", response_model=ConversionFactorsResponse)
+async def conversion_factors(request: ConversionFactorsRequest) -> ConversionFactorsResponse:
+    """
+    Return the permitted conversion-factor units for a given ingredient/food name.
+    Reuses the same vector-db portion lookup used elsewhere in the app.
+    """
+    name = (request.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name must not be empty.")
+
+    logger.info(f"getting conversion factors for name: {name!r}")
+    matched_name, factors = get_conversion_factors_for_query_with_match(name)
+    factors.extend(['ml', 'g'])
+    return ConversionFactorsResponse(name=(matched_name or name), conversion_factors=factors)
 
 @app.get("/health")
 def health_check():

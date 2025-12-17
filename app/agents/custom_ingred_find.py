@@ -231,6 +231,7 @@ def extract_ingredients_direct(
     if stored_state:
         result_raw = stored_state.get("result")
         cost_raw = stored_state.get("cost_usd")
+        cost_usd = 0.0 
         if isinstance(result_raw, bytes):
             result_raw = result_raw.decode("utf-8")
         if isinstance(cost_raw, bytes):
@@ -246,13 +247,13 @@ def extract_ingredients_direct(
             else:
                 inv_weight_factor = find_weight_per_serve(request.dish_name, model_name="gpt5-low")/total_amount
             for ing in result.ingredients:
-                ing.amount = round(ing.amount * inv_weight_factor, 3)
+                ing.amount = round(ing.amount * inv_weight_factor, 2)
                 if ing.sub_ingredients:
                     for sub_ing in ing.sub_ingredients:
-                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
             
             cached_output = result
-            cached_cost = float(cost_raw)
+            cached_cost = float(cost_raw) + cost_usd
             logger.info(
                 f"[CACHE] IngredientExtraction cache hit for dish={request.dish_name} "
                 f"model={model_name}"

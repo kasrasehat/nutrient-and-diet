@@ -1,6 +1,9 @@
 from pydantic import BaseModel, Field, model_validator, field_validator
 from enum import Enum
 from typing import Dict, List, Optional, Literal
+import json
+import re
+from pathlib import Path
 
 EXPECTED_UNITS = {
     "Calories": "kCal",
@@ -170,6 +173,81 @@ class UnitEnum(str, Enum):
     onion = "Onion"
     
     
+#
+# IMPORTANT:
+# - Keep the UnitEnum class above stable (existing member names may be referenced in code).
+# - To support a huge number of additional units, we extend UnitEnum at import-time by
+#   loading values from `unit_enum_extra_units.json`.
+#
+
+_UnitEnumBase = UnitEnum  # preserve original curated members
+
+
+def _load_extra_unit_values() -> list[str]:
+    extra_path = Path(__file__).with_name("unit_enum_extra_units.json")
+    if not extra_path.exists():
+        return []
+    try:
+        data = json.loads(extra_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [x.strip() for x in data if isinstance(x, str) and x.strip()]
+
+
+_NON_WORD = re.compile(r"[^0-9a-zA-Z_]+")
+
+
+def _make_member_name(value: str, used_names: set[str]) -> str:
+    """
+    Deterministic enum member name generation for extra units.
+    Base/curated member names remain unchanged.
+    """
+    s = value.strip().lower()
+    s = s.replace("µ", "u").replace("μ", "u")
+    s = s.replace("%", "pct")
+    s = s.replace("&", "and")
+    s = _NON_WORD.sub("_", s).strip("_")
+    if not s:
+        s = "unit"
+        
+    # if s[0].isdigit():
+    #     s = f"u_{s}"
+        
+    if s in {"class", "def", "return", "from", "import"}:
+        s = f"unit_{s}"
+
+    name = s
+    i = 2
+    while name in used_names:
+        name = f"{s}_{i}"
+        i += 1
+    used_names.add(name)
+    return name
+
+
+def _extend_unit_enum(base_enum: type[Enum]) -> type[Enum]:
+    members: dict[str, str] = {e.name: e.value for e in base_enum}  # type: ignore[attr-defined]
+    used_names = set(members.keys())
+    used_values = set(members.values())
+
+    extras = sorted(set(_load_extra_unit_values()), key=lambda x: x.lower())
+    for v in extras:
+        if v in used_values:
+            continue
+        name = _make_member_name(v, used_names)
+        members[name] = v
+        used_values.add(v)
+
+    # Create a str-backed Enum so pydantic treats values as strings
+    return Enum("UnitEnum", members, type=str)
+
+
+# Shadow UnitEnum with the extended version (everything below uses the extended enum)
+UnitEnum = _extend_unit_enum(_UnitEnumBase)
+
+
 class CookMethodEnum(str, Enum):
     raw = "raw"
     boiled = "boiled"          # (user wrote "boilered"; normalized to 'boiled')
@@ -269,6 +347,35 @@ class IngredientExtractionOutput(BaseModel):
 class Ingredient_extractor_service_output(BaseModel):
     ingredients: IngredientExtractionOutput
     serving_size: output_serving_size
+
+
+# ---------------- Recipe generation schemas ----------------
+
+class RecipeGenerationInput(IngredientExtractionInput):
+    """
+    Accepts the same fields as IngredientExtractionInput, plus an optional model_name.
+    This keeps the request compatible with the /extract-ingredients payload shape.
+    """
+    model_name: Optional[str] = Field(
+        default="gpt5-low",
+        description="LLM model alias/name used for recipe generation (e.g., gpt5-low, gpt-4o-mini, gpt-4.1).",
+    )
+
+
+class RecipeGenerationOutput(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+    cuisine_type: Optional[str] = None
+    # Echo back the ingredients used for recipe generation
+    ingredients: List[Ingredient]
+    # The generated recipe, formatted for human readability
+    recipe: str
+
+
+class RecipeGenerationServiceOutput(BaseModel):
+    recipe_output: RecipeGenerationOutput
+    # Total cost in USD for ingredient extraction + recipe generation.
+    # total_cost_usd: float
 
  
 class NutrientField(BaseModel):
@@ -518,11 +625,21 @@ class Pagable(BaseModel):
 
 class SearchFoodResponse(BaseModel):
     query: str = Field(description="Original search query.")
-    conversion_factors: List[str] = Field(
-        default_factory=list,
-        description="Permitted units and conversion factors for the query.",
-    )
     results: List[FoodSearchResult] = Field(
         description="List of the closest matching foods to the query."
     )
     pagable: Pagable
+
+
+class ConversionFactorsRequest(BaseModel):
+    name: str = Field(
+        description="Free-text ingredient/food name to retrieve permitted conversion units for."
+    )
+
+
+class ConversionFactorsResponse(BaseModel):
+    name: str = Field(description="Echo of the requested ingredient/food name.")
+    conversion_factors: List[str] = Field(
+        default_factory=list,
+        description="Permitted units (conversion factors are applied internally where needed).",
+    )

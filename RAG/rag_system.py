@@ -1327,6 +1327,7 @@ def get_vectordb_state() -> Dict[str, Any]:
       - yield_db
       - retention_db
       - redis_client
+      - redis_client_recipe
 
     Environment variables (optional):
       - OPENAI_API_KEY
@@ -1398,6 +1399,15 @@ def get_vectordb_state() -> Dict[str, Any]:
             decode_responses=True,
             password=REDIS_PASSWORD,
         )
+
+        # Dedicated DB for recipe generation cache
+        redis_client_recipe = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=6,
+            decode_responses=True,
+            password=REDIS_PASSWORD,
+        )
     else:
         redis_client = redis.Redis(
             host=REDIS_HOST,
@@ -1433,6 +1443,13 @@ def get_vectordb_state() -> Dict[str, Any]:
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=5,
+            decode_responses=True,
+        )
+
+        redis_client_recipe = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=6,
             decode_responses=True,
         )
 
@@ -1500,6 +1517,7 @@ def get_vectordb_state() -> Dict[str, Any]:
         "redis_client_diet": redis_client_diet,
         "redis_client_total": redis_client_total,
         "redis_serving_size": redis_serving_size,
+        "redis_client_recipe": redis_client_recipe,
         "search_dataset": search_dataset,
         "food_names": food_names,
         "lowercase_food_names": lowercase_food_names,
