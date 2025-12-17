@@ -134,7 +134,6 @@ def read_json(path: Path) -> List[Dict[str, Any]]:
     raise ValueError(f"Unsupported JSON structure in {path}: expected list or dict, got {type(data)}")
 
 
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(

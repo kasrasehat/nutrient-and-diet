@@ -112,10 +112,18 @@ def build_portion_json() -> None:
                 else:
                     # SR Legacy: only use food_name for food_desc
                     # and treat the modifier text as the "unit" name.
-                    food_desc = food_name
-                    modifier = (row.get("modifier") or "").strip()
-                    # use modifier as conversion name (e.g. "serving", "serving 1 roll with icing")
-                    conversion_name = modifier if modifier else None
+                    measure_unit_id = (row.get("measure_unit_id") or "").strip()
+                    if measure_unit_id=="9999":
+                        food_desc = food_name
+                        modifier = (row.get("modifier") or "").strip()
+                        amount = (row.get("amount") or "").strip()
+                        # use modifier and amount as conversion name (e.g. "serving", "serving 1 roll with icing")
+                        conversion_name = str(amount) + " " + modifier if modifier else None
+                    else:
+                        food_desc = food_name
+                        modifier = (row.get("modifier") or "").strip()
+                        # use modifier as conversion name (e.g. "serving", "serving 1 roll with icing")
+                        conversion_name = unit_id_to_name.get(measure_unit_id)
 
                 gram_weight_raw = (row.get("gram_weight") or "").strip()
                 if not conversion_name or not gram_weight_raw:
