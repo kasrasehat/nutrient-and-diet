@@ -171,18 +171,21 @@ def llm_as_convertor(model_name: str, ingredient: str, unit: str) -> float:
         return 1.0
 
 
-def llm_batch_convertor(model_name: str, ingredient_unit_pairs: List[Dict[str, str]]) -> List[float]:
+def llm_batch_convertor(
+    model_name: str,
+    ingredient_unit_pairs: List[Dict[str, str]],
+) -> tuple[List[float], float]:
     """
     Batch version of llm_as_convertor. Process multiple ingredient-unit pairs in one LLM call.
-    Returns a list of conversion factors in the same order as input pairs.
+    Returns (conversion_factors, batch_cost_usd) in the same order as input pairs.
     """
     if not ingredient_unit_pairs:
-        return []
+        return [], 0.0
 
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
         logger.warning("[LLM_BATCH_CONVERTOR] OPENAI_API_KEY not set; falling back to 1.0 for all")
-        return [1.0] * len(ingredient_unit_pairs)
+        return [1.0] * len(ingredient_unit_pairs), 0.0
 
     # Use the same alias mapping convention
     alias_map = {
@@ -311,7 +314,7 @@ def llm_batch_convertor(model_name: str, ingredient_unit_pairs: List[Dict[str, s
 
     except Exception as e:
         logger.warning(f"[LLM_BATCH_CONVERTOR] Failed to convert batch: {e}; falling back to 1.0 for all")
-        return [1.0] * len(ingredient_unit_pairs)
+        return [1.0] * len(ingredient_unit_pairs), 0.0
 
 
 def unit_convertor(

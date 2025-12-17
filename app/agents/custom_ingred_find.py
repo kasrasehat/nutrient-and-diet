@@ -206,7 +206,7 @@ def find_weight_per_serve(
             f"[SERVE_LLM] Failed to infer serving size for {food_name!r}: {e}; "
             "falling back to 100.0"
         )
-        return 100.0, "g"
+        return 100.0, "g", 0.0
 
 
 def extract_ingredients_direct(
@@ -245,7 +245,8 @@ def extract_ingredients_direct(
                 w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
                 inv_weight_factor = (request.serving_size.value*w)/total_amount
             else:
-                inv_weight_factor = find_weight_per_serve(request.dish_name, model_name="gpt5-low")/total_amount
+                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                inv_weight_factor = w / total_amount
             for ing in result.ingredients:
                 ing.amount = round(ing.amount * inv_weight_factor, 2)
                 if ing.sub_ingredients:
