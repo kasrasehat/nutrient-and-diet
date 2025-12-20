@@ -367,7 +367,8 @@ def extract_ingredients_direct(
                 - In this case, you are **only mapping the product name**, not reconstructing a recipe.
                 - The ingredient list will usually contain **exactly one ingredient** for such items.
                 - Within sub_ingredient decompose it into the base ingredients and the cook method. for example: "hummus, commercial" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "chickpeas", "amount": 45.0, "unit": "g"}}...]}}]
-                    - "ketchup, commercial" → ingredients: [{{"name": "ketchup", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "tomato", "amount": 45.0, "unit": "g"}}...]}}]
+                - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself while decomposing it into sub_ingredients. for example: "ketchup, commercial" → ingredients: [{{"name": "ketchup", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "tomato", "amount": 45.0, "unit": "g"}}...]}}]
+                - "pizza, commercial" → ingredients: [{{"name": "pizza", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "cheese", "amount": 45.0, "unit": "g"}}..., {{"name": "tomato", "amount": 45.0, "unit": "g"}}...]}}]
 
                 3. If it is a **recipe-style dish** (category b):
                 - Generate a list of ingredients commonly used in the dish.

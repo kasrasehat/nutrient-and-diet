@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Literal
 import json
 import re
 from pathlib import Path
+import os
 
 EXPECTED_UNITS = {
     "Calories": "kCal",
@@ -47,6 +48,14 @@ class Label(BaseModel):
 
 
 class UnitEnum(str, Enum):
+    gram = "g"
+    miligram = "mg"
+    microgram = "µg"
+    milliliter = "ml"
+    
+    
+
+class UnitEnum_all_units(str, Enum):
     gram = "g"
     miligram = "mg"
     microgram = "µg"
@@ -180,11 +189,14 @@ class UnitEnum(str, Enum):
 #   loading values from `unit_enum_extra_units.json`.
 #
 
-_UnitEnumBase = UnitEnum  # preserve original curated members
+_UnitEnumBase = UnitEnum_all_units  # preserve original curated members
 
 
 def _load_extra_unit_values() -> list[str]:
-    extra_path = Path(__file__).with_name("unit_enum_extra_units.json")
+    
+    project_root = Path(os.getenv( "DATASET_ENUM_EXTRA_UNITS", "/dataset"))
+    extra_path = project_root / "unit_enum_extra_units.json"
+    # extra_path = Path(__file__).with_name("unit_enum_extra_units.json")
     if not extra_path.exists():
         return []
     try:
@@ -197,7 +209,6 @@ def _load_extra_unit_values() -> list[str]:
 
 
 _NON_WORD = re.compile(r"[^0-9a-zA-Z_]+")
-
 
 def _make_member_name(value: str, used_names: set[str]) -> str:
     """
@@ -215,8 +226,8 @@ def _make_member_name(value: str, used_names: set[str]) -> str:
     # if s[0].isdigit():
     #     s = f"u_{s}"
         
-    if s in {"class", "def", "return", "from", "import"}:
-        s = f"unit_{s}"
+    # if s in {"class", "def", "return", "from", "import"}:
+    #     s = f"unit_{s}"
 
     name = s
     i = 2
@@ -245,7 +256,7 @@ def _extend_unit_enum(base_enum: type[Enum]) -> type[Enum]:
 
 
 # Shadow UnitEnum with the extended version (everything below uses the extended enum)
-UnitEnum = _extend_unit_enum(_UnitEnumBase)
+UnitEnum_all_units = _extend_unit_enum(_UnitEnumBase)
 
 
 class CookMethodEnum(str, Enum):
@@ -318,6 +329,20 @@ class SubIngredient(BaseModel):
     )
     
 
+class Ingredient_all_units(BaseModel):
+    name: str = Field(description="Name of the ingredient (simple or composite)")
+    amount: Optional[float] = Field(default=None, description="Estimated amount per serving")
+    unit: Optional[UnitEnum_all_units] = Field(default=None, description="Unit of measurement")
+    # NEW: cooking metadata at ingredient level
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
+    sub_ingredients: Optional[List[SubIngredient]] = Field(
+        default=None,
+        description="List of sub-ingredients if this is a composite ingredient"
+    )
+
 
 class Ingredient(BaseModel):
     name: str = Field(description="Name of the ingredient (simple or composite)")
@@ -332,6 +357,10 @@ class Ingredient(BaseModel):
         default=None,
         description="List of sub-ingredients if this is a composite ingredient"
     )
+
+
+
+    
 
 
 class output_serving_size(BaseModel):
@@ -447,7 +476,7 @@ class NutrientCalculationInput(BaseModel):
         "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
         "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS", None
     ]
-    ingredients: List[Ingredient]
+    ingredients: List[Ingredient_all_units]
 
 
 class NutrientCalculationServiceOutput(BaseModel):

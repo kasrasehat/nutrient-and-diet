@@ -91,6 +91,8 @@ $RECYCLE.BIN/
 
 # Local data and large vector DBs
 data/vectorDBs/
+data/
+dataset/
 Create_KB/__pycache__/
 app/__pycache__/
 RAG/__pycache__/

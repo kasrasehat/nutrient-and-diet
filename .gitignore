@@ -143,4 +143,5 @@ Thumbs.db
 
 # Project data and logs
 data/
+dataset/
 *.errors.log
