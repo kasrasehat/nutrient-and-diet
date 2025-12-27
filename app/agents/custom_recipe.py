@@ -62,7 +62,13 @@ class RecipeGeneratorRequest(BaseModel):
 class _RecipeLLMOutput(BaseModel):
     title: str = Field(description="Recipe title")
     servings: int = Field(description="Number of servings the recipe yields")
-    time_minutes_total: Optional[int] = Field(default=None, description="Total time in minutes")
+    time_total: Optional[str] = Field(
+        default=None,
+        description=(
+            "Approximate total time period (NOT an exact duration). "
+            "Use a range or an approximate phrase, e.g. '20–30 min', 'about 45 min', '1–1.5 hours'."
+        ),
+    )
     ingredients: List[str] = Field(description="Human-readable ingredient lines (include quantities and units)")
     steps: List[str] = Field(description="Step-by-step cooking instructions")
     notes: Optional[List[str]] = Field(default=None, description="Optional tips/notes")
@@ -70,14 +76,16 @@ class _RecipeLLMOutput(BaseModel):
 
 _SYSTEM_PROMPT = """You are a professional chef and culinary technical writer.
 
-Write a clear, realistic recipe that matches the dish name and cuisine style, using the provided ingredient list as the source of truth.
+Write a clear, realistic, and informative recipe that matches the dish name and cuisine style, using the provided ingredient list as the source of truth. explain just like a chef.
 
 Rules:
-- Use the provided ingredients; do not introduce major new ingredients. You may add ONLY small pantry staples if needed (water, salt, black pepper) and only when clearly necessary.
+- Use the provided ingredients, amounts, and units; do not introduce major new ingredients.
 - Use reasonable quantities aligned with the provided ingredient amounts where possible.
-- Prefer metric units (g, ml) and common household measures only when helpful.
 - Produce concise, numbered steps with correct cooking order and food safety.
 - Keep the recipe consistent with the requested portion size when given.
+- For time, return an *approximate time period*, not an exact time. Use a range or an approximate phrase:
+  - Good: "20–30 min", "about 45 min", "1–1.5 hours"
+  - Bad: "23 minutes", "47 min 12 sec"
 - Output must strictly match the structured schema.
 """
 
@@ -107,8 +115,8 @@ def _format_recipe_text(model_out: _RecipeLLMOutput) -> str:
     lines.append(model_out.title.strip())
     lines.append("")
     lines.append(f"Servings: {model_out.servings}")
-    if model_out.time_minutes_total is not None:
-        lines.append(f"Total time: {model_out.time_minutes_total} minutes")
+    if model_out.time_total is not None and str(model_out.time_total).strip():
+        lines.append(f"Total time: {str(model_out.time_total).strip()}")
     lines.append("")
     lines.append("Ingredients:")
     for ing_line in model_out.ingredients:

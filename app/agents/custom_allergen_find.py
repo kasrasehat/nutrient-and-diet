@@ -1,8 +1,83 @@
 from typing import List, Dict, Any
+import re
 
 
 def _normalize(text: str) -> str:
     return (text or "").lower().strip()
+
+
+def _sanitize_allergen_id(allergen_id: str) -> str:
+    """
+    Remove cook-method words (see CookMethodEnum in app.models.schemas) from an allergen id.
+
+    Also removes separators around those words by re-tokenizing on common separators like
+    '_', ',', spaces, and '-'.
+
+    Examples:
+      - "milk_boiled" -> "milk"
+      - "deep_fried_tree_nut" -> "tree_nut"
+      - "milk,boiled" -> "milk"
+    """
+    original = (allergen_id or "").strip()
+    if not original:
+        return original
+
+    # Prefer importing the canonical list from schemas, but keep this agent resilient
+    # (schemas.py pulls in pydantic and other app dependencies).
+    try:
+        from app.models.schemas import CookMethodEnum  # type: ignore
+
+        cook_methods = {m.value for m in CookMethodEnum}  # e.g. "deep_fried"
+    except Exception:
+        cook_methods = {
+            "raw",
+            "boiled",
+            "simmered",
+            "steamed",
+            "poached",
+            "blanched",
+            "baked",
+            "roasted",
+            "grilled",
+            "broiled",
+            "pan_fried",
+            "deep_fried",
+            "stir_fried",
+            "pressure_cooked",
+            "slow_cooked",
+            "sous_vide",
+            "air_fried",
+            "smoked",
+            "braised",
+        }
+
+    # Split allergen_id into tokens and remove any cook-method token sequences.
+    # This correctly handles "pan_fried" as ["pan", "fried"] etc.
+    tokens = [t for t in re.split(r"[,_\s\-]+", original.lower()) if t]
+    if not tokens:
+        return original
+
+    method_parts = sorted(
+        {tuple(m.split("_")) for m in cook_methods if m},
+        key=len,
+        reverse=True,
+    )
+
+    kept: List[str] = []
+    i = 0
+    while i < len(tokens):
+        matched = False
+        for parts in method_parts:
+            if parts and tokens[i : i + len(parts)] == list(parts):
+                i += len(parts)
+                matched = True
+                break
+        if not matched:
+            kept.append(tokens[i])
+            i += 1
+
+    sanitized = "_".join(kept).strip("_")
+    return sanitized or original
 
 
 ALLERGEN_KEYWORDS: Dict[str, List[str]] = {
@@ -185,10 +260,11 @@ def detect_allergens(
             has_negation = any(neg_word in ing_norm for neg_word in negation_words)
 
             if ing_norm in norm_keywords or (keyword_found and not has_negation):
-                if original_ing != allergen_id:
-                    name = "contains " + allergen_id + " ("+ original_ing +")"
+                sanitized_original_ing = _sanitize_allergen_id(original_ing)
+                if sanitized_original_ing != allergen_id:
+                    name = "Contains_" + allergen_id + " (" + sanitized_original_ing + ")"
                 else:
-                    name = "contains " + allergen_id
+                    name = "Contains_" + sanitized_original_ing
 
                 if name not in detected_allergens:
                     detected_allergens.add(name)
