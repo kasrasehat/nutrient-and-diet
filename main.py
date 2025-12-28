@@ -9,7 +9,7 @@ from agents.usage import Usage
 from agents.items import ModelResponse
 from typing import Dict, List, Any
 from difflib import SequenceMatcher
-from logging_config import get_logger
+from logging_config import get_logger, LOG_DIR, _write_run_log
 from app.models.schemas import (
     IngredientExtractionInput,
     IngredientExtractionOutput,
@@ -46,12 +46,13 @@ from RAG.rag_portion import get_conversion_factors_for_query_with_match
 import json
 import uvicorn
 from RAG.rag_system import get_vectordb_state
-from utils.process_products_csv import process_csv as process_products_csv_file
+# from utils.process_products_csv import process_csv as process_products_csv_file
 import tempfile
 from pathlib import Path
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 from agents import set_tracing_export_api_key
+from utils import StepTimer, CostAccumulator
 
 logger = get_logger(__name__)
 
@@ -177,16 +178,25 @@ async def decompose_composite_ingredients(extracted: IngredientExtractionOutput)
 # Route to redirect root to API documentation
 @app.get("/", include_in_schema=False)
 def root():
-    return RedirectResponse("/docs")
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        return RedirectResponse("/docs")
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 
 @app.post("/extract-ingredients", response_model=Ingredient_extractor_service_output)
 async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         # Step 1: Ingredient extraction with custom direct model
-        extracted, ingred_cost_usd = extract_ingredients_direct(
-            input_data, model_name="gpt-4.1"
-        )
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                input_data, model_name="gpt-4.1"
+            )
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
         
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
@@ -202,6 +212,8 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Extraction or decomposition failed: {str(e)}")
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 
 @app.post("/generate-recipe", response_model=RecipeGenerationServiceOutput)
@@ -211,10 +223,14 @@ async def generate_recipe(input_data: IngredientExtractionInput):
     2) Generate a recipe from the extracted ingredients + dish metadata
     3) Return recipe + total cost (ingredient extraction + recipe generation)
     """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
-        extracted, ingred_cost_usd = extract_ingredients_direct(
-            input_data, model_name="gpt-4.1"
-        )
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                input_data, model_name="gpt-4.1"
+            )
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
         
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
@@ -232,9 +248,11 @@ async def generate_recipe(input_data: IngredientExtractionInput):
         )
         
         model_name = "gpt5-low"
-        recipe_output, recipe_cost_usd = recipe_generator(
-            req, model_name=model_name
-        )
+        with timer.step("recipe_generator"):
+            recipe_output, recipe_cost_usd = recipe_generator(
+                req, model_name=model_name
+            )
+        cost_acc.add("recipe_generator", recipe_cost_usd, model=model_name)
 
         total_cost_usd = float(ingred_cost_usd or 0.0) + float(recipe_cost_usd or 0.0)
         logger.info(
@@ -249,10 +267,14 @@ async def generate_recipe(input_data: IngredientExtractionInput):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
     
 @app.post("/calculate-nutrients", response_model=NutrientCalculationServiceOutput)
 async def calculate_nutrients(input_data: NutrientCalculationInput):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         logger.info(f"Calculating nutrients for ingredients: {input_data.ingredients}")
 
@@ -290,7 +312,8 @@ async def calculate_nutrients(input_data: NutrientCalculationInput):
                         from app.models.schemas import UnitEnum
                         ingredient.unit = UnitEnum.gram
 
-        nutrients, burning_rate = calculate_dish_nutrients(input_data.dish_name, input_data.ingredients)
+        with timer.step("calculate_dish_nutrients"):
+            nutrients, burning_rate = calculate_dish_nutrients(input_data.dish_name, input_data.ingredients)
         return NutrientCalculationServiceOutput(
             nutrients=nutrients,
             burning_rate=burning_rate
@@ -298,10 +321,14 @@ async def calculate_nutrients(input_data: NutrientCalculationInput):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
     
 @app.post("/generate-allergen-labels",response_model=AllergenLabelingOutput)
 async def generate_allergen_labels(input_data: FoodLabelingInput):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         # Collect ingredient names and any sub-ingredient names into a flat list
         ingredient_names: List[str] = []
@@ -318,31 +345,44 @@ async def generate_allergen_labels(input_data: FoodLabelingInput):
             return AllergenLabelingOutput(allergen_labels=[])
 
         # Use the rule-based allergen detector
-        detection = detect_allergens(ingredient_names)
+        with timer.step("detect_allergens"):
+            detection = detect_allergens(ingredient_names)
         allergens = detection.get("allergens", [])
 
         return AllergenLabelingOutput(allergen_labels=allergens)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
     
     
 @app.post("/generate-diet-labels",response_model=DietLabelingOutput)
 async def generate_diet_labels(input_data: FoodLabelingInput):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         # Use cached-or-LLM diet detection helper with cost tracking
-        labels_output, model_cost_usd = await detect_diets(input_data)
+        with timer.step("detect_diets"):
+            labels_output, model_cost_usd = await detect_diets(input_data)
+        cost_acc.add("detect_diets", model_cost_usd, model="diet_labeling")
         return DietLabelingOutput(diet_labels=labels_output.diet_labels)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 
 @app.post("/extract-ingredients-and-label-allergens", response_model=ExtractAndLabel)
 async def extract_ingredients_label_allergens(input_data: IngredientExtractionInput):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         # Step 1: Ingredient extraction with custom direct model
-        extracted, ingred_cost_usd = extract_ingredients_direct(
-            input_data, model_name="gpt-4.1"
-        )
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                input_data, model_name="gpt-4.1"
+            )
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
         
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
@@ -366,7 +406,8 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
             return ExtractAndLabel(ingredients=extracted, allergen_labels=AllergenLabelingOutput(allergen_labels=[]), diet_labels=DietLabelingOutput(diet_labels=[]))
 
         # Use the rule-based allergen detector
-        detection = detect_allergens(ingredient_names)
+        with timer.step("detect_allergens"):
+            detection = detect_allergens(ingredient_names)
         allergens = detection.get("allergens", [])
         
         return ExtractAndLabel(
@@ -377,17 +418,27 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
     
 @app.post("/extract-ingredients-and-label-diets", response_model=ExtractAndLabel)
 async def extract_ingredients_label_diets(input_data: IngredientExtractionInput):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         # Step 1: Ingredient extraction with custom direct model
-        extracted, ingred_cost_usd = extract_ingredients_direct(
-            input_data, model_name="gpt-4.1"
-        )
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                input_data, model_name="gpt-4.1"
+            )
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
 
         # Use cached-or-LLM diet detection helper with cost tracking
-        labels_output, model_cost_usd = await detect_diets(FoodLabelingInput(dish_name=extracted.dish_name, ingredients=extracted.ingredients))
+        with timer.step("detect_diets"):
+            labels_output, model_cost_usd = await detect_diets(
+                FoodLabelingInput(dish_name=extracted.dish_name, ingredients=extracted.ingredients)
+            )
+        cost_acc.add("detect_diets", model_cost_usd, model="diet_labeling")
         # log total cost
         logger.info(f"Total cost for diet labeling: {(model_cost_usd + ingred_cost_usd):.6f} USD")
         
@@ -399,9 +450,13 @@ async def extract_ingredients_label_diets(input_data: IngredientExtractionInput)
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
     
 @app.post("/extract-ingredients-and-calculate-nutrients", response_model=ExtractAndCalculateNutrient)
 async def extract_ingredients_calculate_nutrients(request: IngredientNutrientRequest):
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         
         logger.info(f"Extracting ingredients and calculating nutrients for dish: {request.dish_name} , source: {request.source}, description: {request.description}, cuisine_type: {request.cuisine_type}")
@@ -420,11 +475,15 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 w = request.serving_size.value
                 serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
             elif request.serving_size.unit == "per_serve":
-                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                with timer.step("find_weight_per_serve"):
+                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
                 inv_weight_factor = w/100
                 serving_size = output_serving_size(value=w, unit=unit)
             else:
-                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                with timer.step("find_weight_per_serve"):
+                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
                 inv_weight_factor = w/100
                 serving_size = output_serving_size(value=w, unit=unit)
             
@@ -439,16 +498,17 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 burning_rate = float(burning_rate)
                 # Convert the ingredients and nutrients back to the original amount.
                 for ing in extracted.ingredients:
-                    ing.amount = round(ing.amount * inv_weight_factor, 3)
+                    ing.amount = round(ing.amount * inv_weight_factor, 2)
                     if ing.sub_ingredients:
                         for sub_ing in ing.sub_ingredients:
-                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
                         
                 for nutrient in nutrients.nutrients:
                     nutrient.value = round(nutrient.value * inv_weight_factor, 3)
                 
                 burning_rate = round(burning_rate * inv_weight_factor, 1)
                 total_cost_usd = ingred_cost_usd + cost_usd
+                cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
                 logger.info(
                     "[CACHE] /extract-ingredients-and-calculate-nutrients HIT "
                     f"dish={extracted.dish_name!r} total_cost_usd={total_cost_usd:.6f}"
@@ -465,9 +525,11 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 pass
         
         # Step 1: Ingredient extraction with custom direct model
-        extracted, ingred_cost_usd = extract_ingredients_direct(
-            request, model_name="gpt5-low"
-        )
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                request, model_name="gpt5-low"
+            )
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt5-low")
 
         # Step 2: Decompose any composite ingredients
         # flattened_ingredients = await decompose_composite_ingredients(extracted)
@@ -483,20 +545,23 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
             inv_weight_factor = 1/weight_factor
             
             for ing in extracted.ingredients:
-                ing.amount = round(ing.amount * weight_factor, 3)
+                ing.amount = round(ing.amount * weight_factor, 2)
                 
                 if ing.sub_ingredients:
                     for sub_ing in ing.sub_ingredients:
-                        sub_ing.amount = round(sub_ing.amount * weight_factor, 3)
+                        sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
 
         
-        nutrients, burning_rate = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
+        with timer.step("calculate_dish_nutrients"):
+            nutrients, burning_rate = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
         total_agent_cost = float(ingred_cost_usd or 0.0)
         
         # 2) RAG cost (embeddings + LLM inside rag_system)
         rag_cost = get_rag_cost_summary(reset=True)
         rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
+        cost_acc.add("rag_total_cost_usd", rag_total, model="rag")
         total_cost_usd = total_agent_cost + rag_total
+        
 
         logger.info(
             "[COST] /extract-ingredients-and-calculate-nutrients "
@@ -510,10 +575,10 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         
         # Convert the ingredients and nutrients back to the original amount.
         for ing in extracted.ingredients:
-                ing.amount = round(ing.amount * inv_weight_factor, 3)
+                ing.amount = round(ing.amount * inv_weight_factor, 2)
                 if ing.sub_ingredients:
                     for sub_ing in ing.sub_ingredients:
-                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
         
         for nutrient in nutrients.nutrients:
             nutrient.value = round(nutrient.value * inv_weight_factor, 3)
@@ -532,6 +597,8 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
     
 @app.post("/extract-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
 async def extract_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
@@ -542,6 +609,8 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
       3) Detect allergens
       4) Determine diet compatibility
     """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         logger.info(
             "[PIPELINE] Starting full pipeline for dish=%r source=%r description=%r cuisine=%r",
@@ -568,11 +637,15 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                 w = request.serving_size.value
                 serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
             elif request.serving_size.unit == "per_serve":
-                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                with timer.step("find_weight_per_serve"):
+                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
                 inv_weight_factor = w / 100
                 serving_size = output_serving_size(value=w, unit=unit)
             else:
-                w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                with timer.step("find_weight_per_serve"):
+                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
                 inv_weight_factor = w / 100
                 serving_size = output_serving_size(value=w, unit=unit)
 
@@ -604,16 +677,17 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
                 # Scale ingredients and nutrients back to requested amount.
                 for ing in extracted.ingredients:
-                    ing.amount = round(ing.amount * inv_weight_factor, 3)
+                    ing.amount = round(ing.amount * inv_weight_factor, 2)
                     if ing.sub_ingredients:
                         for sub_ing in ing.sub_ingredients:
-                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
 
                 for nutrient in nutrients.nutrients:
                     nutrient.value = round(nutrient.value * inv_weight_factor, 3)
 
                 burning_rate = round(burning_rate * inv_weight_factor, 1)
                 total_cost_usd = ingred_cost_usd + cost_usd
+                cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
 
                 logger.info(
                     "[CACHE] /extract-ingredients-label-and-calculate-nutrients HIT "
@@ -633,9 +707,11 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
         # ---- CACHE MISS: run full pipeline ----
         # 1) Ingredient extraction
-        extracted, ingred_cost_usd = extract_ingredients_direct(
-            request, model_name="gpt-4.1"
-        )
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                request, model_name="gpt-4.1"
+            )
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
            
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
@@ -650,16 +726,17 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
             inv_weight_factor = 1/weight_factor
             
             for ing in extracted.ingredients:
-                ing.amount = round(ing.amount * weight_factor, 3)
+                ing.amount = round(ing.amount * weight_factor, 2)
                 
                 if ing.sub_ingredients:
                     for sub_ing in ing.sub_ingredients:
-                        sub_ing.amount = round(sub_ing.amount * weight_factor, 3)
+                        sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
     
         # 2) Nutrient calculation
-        nutrients, burning_rate = calculate_dish_nutrients(
-            extracted.dish_name, extracted.ingredients
-        )
+        with timer.step("calculate_dish_nutrients"):
+            nutrients, burning_rate = calculate_dish_nutrients(
+                extracted.dish_name, extracted.ingredients
+            )
 
         # 3) Rule-based allergen detection
         ingredient_names: List[str] = []
@@ -672,24 +749,28 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                         ingredient_names.append(sub.name)
 
         if ingredient_names:
-            allergen_detection = detect_allergens(ingredient_names)
+            with timer.step("detect_allergens"):
+                allergen_detection = detect_allergens(ingredient_names)
             allergen_labels = allergen_detection.get("allergens", [])
         else:
             allergen_labels = []
 
         # 4) Diet labeling via cached detector
-        diet_output, diet_cost_usd = await detect_diets(
-            FoodLabelingInput(
-                dish_name=extracted.dish_name,
-                ingredients=extracted.ingredients,
+        with timer.step("detect_diets"):
+            diet_output, diet_cost_usd = await detect_diets(
+                FoodLabelingInput(
+                    dish_name=extracted.dish_name,
+                    ingredients=extracted.ingredients,
+                )
             )
-        )
+        cost_acc.add("detect_diets", diet_cost_usd, model="diet_labeling")
 
         # ---- COST COMPUTATION (ingredients + diet + RAG) ----
         total_agent_cost = float(ingred_cost_usd or 0.0) + float(diet_cost_usd or 0.0)
 
         rag_cost = get_rag_cost_summary(reset=True)
         rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
+        cost_acc.add("rag_total_cost_usd", rag_total, model="rag")
         total_cost_usd = total_agent_cost + rag_total
 
         logger.info(
@@ -717,10 +798,10 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
         # Scale to requested serve
         for ing in extracted.ingredients:
-            ing.amount = round(ing.amount * inv_weight_factor, 3)
+            ing.amount = round(ing.amount * inv_weight_factor, 2)
             if ing.sub_ingredients:
                 for sub_ing in ing.sub_ingredients:
-                    sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 3)
+                    sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
 
         for nutrient in nutrients.nutrients:
             nutrient.value = round(nutrient.value * inv_weight_factor, 3)
@@ -738,6 +819,8 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Full pipeline failed: {str(e)}")
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 @app.post("/filter-ingredients", response_model=SearchFoodResponse)
 async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
@@ -754,6 +837,8 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
     - `total_elements` is the total number of matching foods across the whole dataset,
       and `total_pages` is derived from this count and `page_size`.
     """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
     try:
         query = (request.query or "").strip()
         if not query:
@@ -854,6 +939,8 @@ async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
     except Exception as e:
         logger.error(f"/search-food failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 
 @app.post("/conversion-factors", response_model=ConversionFactorsResponse)
@@ -862,18 +949,29 @@ async def conversion_factors(request: ConversionFactorsRequest) -> ConversionFac
     Return the permitted conversion-factor units for a given ingredient/food name.
     Reuses the same vector-db portion lookup used elsewhere in the app.
     """
-    name = (request.name or "").strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Name must not be empty.")
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        name = (request.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Name must not be empty.")
 
-    logger.info(f"getting conversion factors for name: {name!r}")
-    matched_name, factors = get_conversion_factors_for_query_with_match(name)
-    factors.extend(['ml', 'g'])
-    return ConversionFactorsResponse(name=(matched_name or name), conversion_factors=factors)
+        logger.info(f"getting conversion factors for name: {name!r}")
+        with timer.step("get_conversion_factors_for_query_with_match"):
+            matched_name, factors = get_conversion_factors_for_query_with_match(name)
+        factors.extend(["ml", "g"])
+        return ConversionFactorsResponse(name=(matched_name or name), conversion_factors=factors)
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        return {"status": "healthy"}
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
