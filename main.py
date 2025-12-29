@@ -13,6 +13,8 @@ from logging_config import get_logger, LOG_DIR, _write_run_log
 from app.models.schemas import (
     IngredientExtractionInput,
     IngredientExtractionOutput,
+    Ingredient,
+    SubIngredient,
     NutrientOutput,
     NutrientCalculationInput,
     IngredientNutrientRequest,
@@ -36,7 +38,7 @@ from app.models.schemas import (
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
-from app.agents.custom_allergen_find import detect_allergens
+from app.agents.custom_allergen_find import detect_allergens, _sanitize_allergen_id
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
@@ -64,6 +66,96 @@ def _string_similarity(a: str, b: str) -> float:
     Compute a simple similarity ratio between two strings using SequenceMatcher.
     """
     return SequenceMatcher(None, a, b).ratio()
+
+
+def _sanitize_name(name: str) -> str:
+    """Sanitize ingredient/sub-ingredient name using the allergen sanitizer."""
+    sanitized = _sanitize_allergen_id(name or "")
+    return (sanitized.replace("_", " ").strip()) or (name or "")
+
+
+def _transform_standard_food_ingredients(ingredients: List[Ingredient]) -> List[Ingredient]:
+    """
+    If there's exactly 1 ingredient with sub_ingredients, it means the LLM recognized
+    this as a standard food. In that case, transform the sub_ingredients into the main
+    ingredients list and sanitize names.
+    """
+    if len(ingredients) == 1 and ingredients[0].sub_ingredients:
+        # This is a standard food - promote sub_ingredients to main ingredients
+        new_ingredients = []
+        for sub_ing in ingredients[0].sub_ingredients:
+            new_ing = Ingredient(
+                name=_sanitize_name(sub_ing.name),
+                amount=sub_ing.amount,
+                unit=sub_ing.unit,
+                cook_method=sub_ing.cook_method,
+                sub_ingredients=None  # Clear sub_ingredients since we're promoting them
+            )
+            new_ingredients.append(new_ing)
+        return new_ingredients
+    else:
+        # Not a standard food or no sub_ingredients - sanitize existing names
+        sanitized_ingredients = []
+        for ing in ingredients:
+            sanitized_ing = Ingredient(
+                name=_sanitize_name(ing.name),
+                amount=ing.amount,
+                unit=ing.unit,
+                cook_method=ing.cook_method,
+                sub_ingredients=ing.sub_ingredients
+            )
+            # Also sanitize sub_ingredient names if they exist
+            if sanitized_ing.sub_ingredients:
+                sanitized_subs = []
+                for sub in sanitized_ing.sub_ingredients:
+                    sanitized_sub = SubIngredient(
+                        name=_sanitize_name(sub.name),
+                        amount=sub.amount,
+                        unit=sub.unit,
+                        cook_method=sub.cook_method
+                    )
+                    sanitized_subs.append(sanitized_sub)
+                sanitized_ing.sub_ingredients = sanitized_subs
+            sanitized_ingredients.append(sanitized_ing)
+        return sanitized_ingredients
+
+
+def _get_ingredient_names_for_allergen_detection(ingredients: List[Ingredient]) -> List[str]:
+    """
+    Get ingredient names for allergen detection.
+    If any ingredient has sub_ingredients, send only the sub_ingredients' names.
+    Otherwise, send ingredient names + sub_ingredient names.
+    """
+    if not ingredients:
+        return []
+
+    names = []
+
+    # Check if any ingredient has sub_ingredients
+    has_any_sub_ingredients = any(ing.sub_ingredients for ing in ingredients)
+
+    if has_any_sub_ingredients:
+        # Send only sub_ingredients' names
+        for ing in ingredients:
+            if ing.sub_ingredients:
+                for sub in ing.sub_ingredients:
+                    if sub.name and str(sub.name).strip():
+                        names.append(_sanitize_name(str(sub.name)))
+                        
+            else:
+                if ing.name and str(ing.name).strip():
+                    names.append(_sanitize_name(str(ing.name)))
+    else:
+        # Send ingredient names + sub_ingredient names
+        for ing in ingredients:
+            if ing.name and str(ing.name).strip():
+                names.append(_sanitize_name(str(ing.name)))
+            if ing.sub_ingredients:
+                for sub in ing.sub_ingredients:
+                    if sub.name and str(sub.name).strip():
+                        names.append(_sanitize_name(str(sub.name)))
+
+    return names
 
 # -------- Cost computation helpers --------
 
@@ -205,8 +297,17 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
             elif input_data.serving_size.unit == "per_serve":
                 serving_size = output_serving_size(value=total_amount, unit="g")
 
+        # Apply standard food transformation if needed
+        transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+        transformed_output = IngredientExtractionOutput(
+            dish_name=extracted.dish_name,
+            ingredients=transformed_ingredients,
+            description=extracted.description,
+            cuisine_type=extracted.cuisine_type
+        )
+
         return Ingredient_extractor_service_output(
-            ingredients=extracted,
+            ingredients=transformed_output,
             serving_size=serving_size
         )
 
@@ -239,12 +340,15 @@ async def generate_recipe(input_data: IngredientExtractionInput):
             elif input_data.serving_size.unit == "per_serve":
                 serving_size = {"value":total_amount, "unit":"g"}
 
+        # Apply standard food transformation if needed
+        transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+
         req = RecipeGeneratorRequest(
             dish_name=input_data.dish_name,
             description=input_data.description,
             cuisine_type=input_data.cuisine_type,
             serving_size=serving_size,
-            ingredients=extracted.ingredients or [],
+            ingredients=transformed_ingredients or [],
         )
         
         model_name = "gpt5-low"
@@ -330,15 +434,8 @@ async def generate_allergen_labels(input_data: FoodLabelingInput):
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
-        # Collect ingredient names and any sub-ingredient names into a flat list
-        ingredient_names: List[str] = []
-        for ing in input_data.ingredients:
-            if ing.name:
-                ingredient_names.append(ing.name)
-            if ing.sub_ingredients:
-                for sub in ing.sub_ingredients:
-                    if sub.name:
-                        ingredient_names.append(sub.name)
+        # Collect ingredient names for allergen detection
+        ingredient_names = _get_ingredient_names_for_allergen_detection(input_data.ingredients)
 
         # If nothing to analyze, return empty list
         if not ingredient_names:
@@ -391,27 +488,29 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
             elif input_data.serving_size.unit == "per_serve":
                 serving_size = output_serving_size(value=total_amount, unit="g")
 
-        # Collect ingredient names and any sub-ingredient names into a flat list
-        ingredient_names: List[str] = []
-        for ing in extracted.ingredients:
-            if ing.name:
-                ingredient_names.append(ing.name)
-            if ing.sub_ingredients:
-                for sub in ing.sub_ingredients:
-                    if sub.name:
-                        ingredient_names.append(sub.name)
+        # Collect ingredient names for allergen detection (before transformation)
+        ingredient_names = _get_ingredient_names_for_allergen_detection(extracted.ingredients)
+
+        # Apply standard food transformation if needed
+        transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+        transformed_output = IngredientExtractionOutput(
+            dish_name=extracted.dish_name,
+            ingredients=transformed_ingredients,
+            description=extracted.description,
+            cuisine_type=extracted.cuisine_type
+        )
 
         # If nothing to analyze, return empty list
         if not ingredient_names:
-            return ExtractAndLabel(ingredients=extracted, allergen_labels=AllergenLabelingOutput(allergen_labels=[]), diet_labels=DietLabelingOutput(diet_labels=[]))
+            return ExtractAndLabel(ingredients=transformed_output, allergen_labels=AllergenLabelingOutput(allergen_labels=[]), diet_labels=DietLabelingOutput(diet_labels=[]))
 
         # Use the rule-based allergen detector
         with timer.step("detect_allergens"):
             detection = detect_allergens(ingredient_names)
         allergens = detection.get("allergens", [])
-        
+
         return ExtractAndLabel(
-            ingredients=extracted,
+            ingredients=transformed_output,
             allergen_labels=AllergenLabelingOutput(allergen_labels=allergens),
             diet_labels=DietLabelingOutput(diet_labels=[])
         )
@@ -433,17 +532,26 @@ async def extract_ingredients_label_diets(input_data: IngredientExtractionInput)
             )
         cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
 
+        # Apply standard food transformation if needed
+        transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+        transformed_output = IngredientExtractionOutput(
+            dish_name=extracted.dish_name,
+            ingredients=transformed_ingredients,
+            description=extracted.description,
+            cuisine_type=extracted.cuisine_type
+        )
+
         # Use cached-or-LLM diet detection helper with cost tracking
         with timer.step("detect_diets"):
             labels_output, model_cost_usd = await detect_diets(
-                FoodLabelingInput(dish_name=extracted.dish_name, ingredients=extracted.ingredients)
+                FoodLabelingInput(dish_name=transformed_output.dish_name, ingredients=transformed_output.ingredients)
             )
         cost_acc.add("detect_diets", model_cost_usd, model="diet_labeling")
         # log total cost
         logger.info(f"Total cost for diet labeling: {(model_cost_usd + ingred_cost_usd):.6f} USD")
-        
+
         return ExtractAndLabel(
-            ingredients=extracted,
+            ingredients=transformed_output,
             allergen_labels=AllergenLabelingOutput(allergen_labels=[]),
             diet_labels=DietLabelingOutput(diet_labels=labels_output.diet_labels)
         )
@@ -496,16 +604,21 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 nutrients = NutrientOutput.model_validate_json(nutrients)
                 ingred_cost_usd = float(cost_raw)
                 burning_rate = float(burning_rate)
+
+                # Apply standard food transformation if needed
+                transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+                extracted.ingredients = transformed_ingredients
+
                 # Convert the ingredients and nutrients back to the original amount.
                 for ing in extracted.ingredients:
                     ing.amount = round(ing.amount * inv_weight_factor, 2)
                     if ing.sub_ingredients:
                         for sub_ing in ing.sub_ingredients:
                             sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
-                        
+
                 for nutrient in nutrients.nutrients:
                     nutrient.value = round(nutrient.value * inv_weight_factor, 3)
-                
+
                 burning_rate = round(burning_rate * inv_weight_factor, 1)
                 total_cost_usd = ingred_cost_usd + cost_usd
                 cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
@@ -555,23 +668,34 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         with timer.step("calculate_dish_nutrients"):
             nutrients, burning_rate = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
         total_agent_cost = float(ingred_cost_usd or 0.0)
-        
+
         # 2) RAG cost (embeddings + LLM inside rag_system)
         rag_cost = get_rag_cost_summary(reset=True)
         rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
         cost_acc.add("rag_total_cost_usd", rag_total, model="rag")
         total_cost_usd = total_agent_cost + rag_total
-        
+
+        # Apply standard food transformation if needed (before caching)
+        transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+        transformed_output = IngredientExtractionOutput(
+            dish_name=extracted.dish_name,
+            ingredients=transformed_ingredients,
+            description=extracted.description,
+            cuisine_type=extracted.cuisine_type
+        )
 
         logger.info(
             "[COST] /extract-ingredients-and-calculate-nutrients "
-            f"dish={extracted.dish_name!r} "
+            f"dish={transformed_output.dish_name!r} "
             f"ingredient_model_cost_usd={total_agent_cost:.6f} "
             f"rag_cost={rag_cost} TOTAL={total_cost_usd:.6f} USD"
         )
         # everything will be cached per 100g of the dish.
-        cached_results = {"ingredients": json.dumps(extracted.model_dump()), "total_cost_usd": str(total_cost_usd), "nutrients": json.dumps(nutrients.model_dump()), "burning_rate": str(burning_rate)}
+        cached_results = {"ingredients": json.dumps(transformed_output.model_dump()), "total_cost_usd": str(total_cost_usd), "nutrients": json.dumps(nutrients.model_dump()), "burning_rate": str(burning_rate)}
         redis_client_food.hmset(cache_key, cached_results)
+
+        # Use transformed ingredients for the final response
+        extracted = transformed_output
         
         # Convert the ingredients and nutrients back to the original amount.
         for ing in extracted.ingredients:
@@ -669,6 +793,10 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                 ingred_cost_usd = float(cost_raw)
                 burning_rate = float(burning_rate_raw)
 
+                # Apply standard food transformation if needed
+                transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+                extracted.ingredients = transformed_ingredients
+
                 allergen_list = json.loads(allergens_raw)
                 allergen_output = AllergenLabelingOutput(allergen_labels=allergen_list)
 
@@ -739,14 +867,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
             )
 
         # 3) Rule-based allergen detection
-        ingredient_names: List[str] = []
-        for ing in extracted.ingredients:
-            if ing.name:
-                ingredient_names.append(ing.name)
-            if ing.sub_ingredients:
-                for sub in ing.sub_ingredients:
-                    if sub.name:
-                        ingredient_names.append(sub.name)
+        ingredient_names = _get_ingredient_names_for_allergen_detection(extracted.ingredients)
 
         if ingredient_names:
             with timer.step("detect_allergens"):
@@ -773,9 +894,18 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
         cost_acc.add("rag_total_cost_usd", rag_total, model="rag")
         total_cost_usd = total_agent_cost + rag_total
 
+        # Apply standard food transformation if needed (before caching)
+        transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+        transformed_output = IngredientExtractionOutput(
+            dish_name=extracted.dish_name,
+            ingredients=transformed_ingredients,
+            description=extracted.description,
+            cuisine_type=extracted.cuisine_type
+        )
+
         logger.info(
             "[COST] Full pipeline /extract-ingredients-label-and-calculate-nutrients "
-            f"dish={extracted.dish_name!r} "
+            f"dish={transformed_output.dish_name!r} "
             f"ingredient_model_cost_usd={float(ingred_cost_usd or 0.0):.6f} "
             f"diet_model_cost_usd={float(diet_cost_usd or 0.0):.6f} "
             f"rag_cost={rag_cost} "
@@ -785,7 +915,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
         # Cache results per 100 g of dish
         try:
             cached_results = {
-                "ingredients": json.dumps(extracted.model_dump()),
+                "ingredients": json.dumps(transformed_output.model_dump()),
                 "total_cost_usd": str(total_cost_usd),
                 "nutrients for 100g": json.dumps(nutrients.model_dump()),
                 "burning_rate": str(burning_rate),
@@ -795,6 +925,9 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
             redis_client_total.hmset(cache_key, cached_results)
         except Exception as e:
             logger.warning(f"Redis hmset failed in full pipeline cache: {e}")
+
+        # Use transformed ingredients for the final response
+        extracted = transformed_output
 
         # Scale to requested serve
         for ing in extracted.ingredients:
