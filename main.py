@@ -38,7 +38,8 @@ from app.models.schemas import (
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
-from app.agents.custom_allergen_find import detect_allergens, _sanitize_allergen_id
+from app.agents.custom_allergen_find import _sanitize_allergen_id
+from app.agents.custom_allergen_labeling import detect_allergens_llm
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
@@ -270,13 +271,8 @@ async def decompose_composite_ingredients(extracted: IngredientExtractionOutput)
 # Route to redirect root to API documentation
 @app.get("/", include_in_schema=False)
 def root():
-    timer = StepTimer()
-    cost_acc = CostAccumulator()
-    try:
-        return RedirectResponse("/docs")
-    finally:
-        _write_run_log(timer, cost_acc, LOG_DIR)
-
+    return RedirectResponse("/docs")
+    
 
 @app.post("/extract-ingredients", response_model=Ingredient_extractor_service_output)
 async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
@@ -442,8 +438,12 @@ async def generate_allergen_labels(input_data: FoodLabelingInput):
             return AllergenLabelingOutput(allergen_labels=[])
 
         # Use the rule-based allergen detector
-        with timer.step("detect_allergens"):
-            detection = detect_allergens(ingredient_names)
+        with timer.step("detect_allergens_llm"):
+            detection, allergen_cost_usd = await detect_allergens_llm(
+                dish_name=input_data.dish_name,
+                ingredients=ingredient_names,
+            )
+        cost_acc.add("detect_allergens_llm", allergen_cost_usd, model="allergen_labeling")
         allergens = detection.get("allergens", [])
 
         return AllergenLabelingOutput(allergen_labels=allergens)
@@ -505,8 +505,12 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
             return ExtractAndLabel(ingredients=transformed_output, allergen_labels=AllergenLabelingOutput(allergen_labels=[]), diet_labels=DietLabelingOutput(diet_labels=[]))
 
         # Use the rule-based allergen detector
-        with timer.step("detect_allergens"):
-            detection = detect_allergens(ingredient_names)
+        with timer.step("detect_allergens_llm"):
+            detection, allergen_cost_usd = await detect_allergens_llm(
+                dish_name=extracted.dish_name,
+                ingredients=ingredient_names,
+            )
+        cost_acc.add("detect_allergens_llm", allergen_cost_usd, model="allergen_labeling")
         allergens = detection.get("allergens", [])
 
         return ExtractAndLabel(
@@ -870,8 +874,12 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
         ingredient_names = _get_ingredient_names_for_allergen_detection(extracted.ingredients)
 
         if ingredient_names:
-            with timer.step("detect_allergens"):
-                allergen_detection = detect_allergens(ingredient_names)
+            with timer.step("detect_allergens_llm"):
+                allergen_detection, allergen_cost_usd = await detect_allergens_llm(
+                    dish_name=extracted.dish_name,
+                    ingredients=ingredient_names,
+                )
+            cost_acc.add("detect_allergens_llm", allergen_cost_usd, model="allergen_labeling")
             allergen_labels = allergen_detection.get("allergens", [])
         else:
             allergen_labels = []

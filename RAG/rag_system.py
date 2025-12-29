@@ -1328,6 +1328,7 @@ def get_vectordb_state() -> Dict[str, Any]:
       - retention_db
       - redis_client
       - redis_client_recipe
+      - redis_client_allergen
 
     Environment variables (optional):
       - OPENAI_API_KEY
@@ -1391,6 +1392,15 @@ def get_vectordb_state() -> Dict[str, Any]:
             password=REDIS_PASSWORD,
         )
 
+        # Dedicated DB for allergen labeling cache
+        redis_client_allergen = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=7,
+            decode_responses=True,
+            password=REDIS_PASSWORD,
+        )
+
         # Dedicated DB for serving size cache
         redis_serving_size = redis.Redis(
             host=REDIS_HOST,
@@ -1437,6 +1447,12 @@ def get_vectordb_state() -> Dict[str, Any]:
             host=REDIS_HOST,
             port=REDIS_PORT,
             db=4,
+            decode_responses=True,
+        )
+        redis_client_allergen = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            db=7,
             decode_responses=True,
         )
         redis_serving_size = redis.Redis(
@@ -1516,6 +1532,7 @@ def get_vectordb_state() -> Dict[str, Any]:
         "redis_client_ingredient": redis_client_ingredient,
         "redis_client_diet": redis_client_diet,
         "redis_client_total": redis_client_total,
+        "redis_client_allergen": redis_client_allergen,
         "redis_serving_size": redis_serving_size,
         "redis_client_recipe": redis_client_recipe,
         "search_dataset": search_dataset,

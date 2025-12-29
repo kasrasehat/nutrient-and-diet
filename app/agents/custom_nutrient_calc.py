@@ -162,7 +162,7 @@ def _sum_fields(idx: Dict[str, Dict[str, NutrientField]],
 
     return NutrientField(
         nutrientName="",  # will be overwritten to category label
-        value=round(total_val, 2),
+        value=round(total_val, 3),
         unit=unit or (preferred_unit or ""),
         source=source or "USDA",
     )

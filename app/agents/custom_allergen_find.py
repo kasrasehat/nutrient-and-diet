@@ -120,6 +120,7 @@ ALLERGEN_KEYWORDS: Dict[str, List[str]] = {
         "meringue",
     ],
     "fish": [
+        "fish",
         "salmon",
         "tuna",
         "cod",
