@@ -13,6 +13,7 @@ from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores.utils import filter_complex_metadata
 from langchain_community.retrievers.bm25 import BM25Retriever
 from logging_config import get_logger
+from app.models.schemas import Ingredient, IngredientExtractionOutput, IngredientNutrientRequest
 
 # ---- Added imports for Monta embedder ----
 from typing import Optional
@@ -132,6 +133,176 @@ def get_rag_cost_summary(reset: bool = True) -> Dict[str, float]:
         _reset_rag_cost_state()
 
     return summary
+
+
+# ---------------- Single-ingredient shortcut (dish-name -> dataset match) ----------------
+
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    """
+    Cosine similarity between two vectors.
+    Returns 0.0 if one vector is empty/zero-norm.
+    """
+    try:
+        va = np.array(a, dtype=np.float32)
+        vb = np.array(b, dtype=np.float32)
+        denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+        if denom <= 0:
+            return 0.0
+        return float(np.dot(va, vb) / denom)
+    except Exception:
+        return 0.0
+
+
+def _estimate_embedding_cost_usd(model_name: str, text: str) -> float:
+    """
+    Estimate embedding cost without mutating the global RAG cost counters.
+    """
+    try:
+        tokens = _estimate_tokens(text or "")
+        if tokens <= 0:
+            return 0.0
+        price = _RAG_EMBED_PRICING.get(model_name)
+        if not price:
+            return 0.0
+        return float(tokens / 1_000_000.0 * price)
+    except Exception:
+        return 0.0
+
+
+def try_extract_single_ingredient_from_dataset(
+    request: IngredientNutrientRequest,
+    *,
+    similarity_threshold: Optional[float] = None,
+) -> Optional[tuple[IngredientExtractionOutput, float]]:
+    """
+    Attempt a fast-path ingredient extraction:
+      - Retrieve the single most similar dataset food for request.dish_name (k=1, fetch_k=1)
+      - Compute cosine similarity between embeddings of (dish_name) and (retrieved food)
+      - If similarity < threshold: return None
+      - Else: return an IngredientExtractionOutput with a single Ingredient whose name is the
+        retrieved food description and amount equals the resolved serving size weight.
+
+    Notes:
+    - This function avoids mutating the global RAG cost counters; it estimates embedding cost locally.
+    - Serving-size resolution follows `main.py:585-594` logic, but without `inv_weight_factor`.
+    """
+    if not isinstance(request, IngredientNutrientRequest):
+        return None
+
+    dish_name = str(getattr(request, "dish_name", "") or "").strip()
+    if not dish_name:
+        return None
+
+    # Threshold (env override)
+    if similarity_threshold is None:
+        try:
+            similarity_threshold = float(os.getenv("SINGLE_INGREDIENT_SIM_THRESHOLD", "0.9"))
+        except Exception:
+            similarity_threshold = 0.85
+
+    # Resolve requested serving size (amount/unit) using the same logic as main.py (without scaling).
+    serve_cost_usd = 0.0
+    w: float
+    unit: str
+    try:
+        if request.serving_size and request.serving_size.unit in {"g", "ml"}:
+            w = float(request.serving_size.value or 0.0)
+            unit = str(request.serving_size.unit)
+        elif request.serving_size and request.serving_size.unit == "per_serve":
+            from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
+
+            w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
+        else:
+            from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
+
+            w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
+    except Exception:
+        w, unit, serve_cost_usd = 100.0, "g", 0.0
+
+    # Guardrails
+    if w is None or float(w) < 0:
+        w = 100.0
+    if unit not in {"g", "ml"}:
+        unit = "g"
+
+    # Vector retrieval (k=1, fetch_k=1)
+    state = get_vectordb_state()
+    embedder = state.get("text_embedder")
+    vectordb = state.get("text_db")
+    if embedder is None or vectordb is None:
+        return None
+
+    # Use underlying OpenAIEmbeddings directly to avoid mutating the global RAG cost counters.
+    raw_embeddings = getattr(embedder, "embeddings", None)
+    embedding_model = str(getattr(embedder, "model_name", "text-embedding-3-small") or "text-embedding-3-small")
+    if raw_embeddings is None:
+        return None
+
+    try:
+        query_vec = raw_embeddings.embed_query(dish_name)
+        docs = retry_with_logging(
+            "single_ingredient_dataset_search",
+            _mmr_search_by_vector,
+            vectordb,
+            query_vec,
+            1,
+            1,
+        )
+    except Exception as e:
+        logger.warning(f"single-ingredient shortcut search failed for {dish_name!r}: {e}")
+        return None
+
+    if not docs:
+        return None
+
+    top_doc = docs[0]
+    md = getattr(top_doc, "metadata", {}) or {}
+    candidate = md.get("description") or md.get("_index_col") or getattr(top_doc, "page_content", "") or ""
+    candidate = str(candidate).strip()
+    if not candidate:
+        return None
+
+    # Cosine similarity between dish_name embedding and candidate embedding
+    try:
+        cand_vec = raw_embeddings.embed_query(candidate)
+        sim = _cosine_similarity(query_vec, cand_vec)
+    except Exception as e:
+        logger.warning(f"single-ingredient shortcut similarity failed for {dish_name!r}: {e}")
+        return None
+
+    if sim < float(similarity_threshold or 0.0):
+        logger.info(
+            f"[SINGLE_ING] miss dish={dish_name!r} candidate={candidate!r} "
+            f"sim={sim:.4f} threshold={similarity_threshold}"
+        )
+        return None
+
+    # Estimate embedding costs (two embedding calls: dish_name + candidate)
+    embedding_cost_usd = _estimate_embedding_cost_usd(embedding_model, dish_name) + _estimate_embedding_cost_usd(
+        embedding_model, candidate
+    )
+    ingred_cost_usd = float(embedding_cost_usd + (serve_cost_usd or 0.0))
+
+    out = IngredientExtractionOutput(
+        dish_name=dish_name,
+        description=getattr(request, "description", None),
+        cuisine_type=getattr(request, "cuisine_type", None),
+        ingredients=[
+            Ingredient(
+                name=candidate,
+                amount=float(w),
+                unit=unit,  # UnitEnum accepts "g" or "ml"
+                cook_method=None,
+                sub_ingredients=None,
+            )
+        ],
+    )
+
+    logger.info(
+        f"[SINGLE_ING] HIT dish={dish_name!r} candidate={candidate!r} sim={sim:.4f} "
+        f"amount={w} {unit} cost_usd~={ingred_cost_usd:.6f}"
+    )
+    return out, ingred_cost_usd
 
 # Special fixes where normalized main-name differs from retention key
 SPECIAL_ALIASES = {

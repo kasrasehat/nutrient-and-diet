@@ -1,11 +1,20 @@
 import json
 import os
-from typing import List, Optional, Tuple, Literal
+import zlib
+from typing import Any, Dict, List, Optional, Tuple, Literal
 
 import tiktoken
 from pydantic import BaseModel
 from langchain_openai import ChatOpenAI
+from langchain_core.messages import SystemMessage, HumanMessage
 from app.models.schemas import IngredientExtractionOutput, IngredientNutrientRequest, ServeSize
+from app.agents.ingredient_config import (
+    INGREDIENT_SYSTEM_PROMPT,
+    INGREDIENT_SYSTEM_PROMPT_VERSION,
+    INGREDIENT_PROMPT_CACHE_RETENTION,
+    INGREDIENT_PROMPT_CACHE_SHARDS,
+    INGREDIENT_REDIS_TTL_SECONDS,
+)
 from RAG.rag_system import get_vectordb_state
 from logging_config import get_logger
 
@@ -18,7 +27,7 @@ _INGREDIENT_MODEL_PRICING = {
     "gpt-4.1": {"input_per_million": 5.0, "output_per_million": 15.0},
     "gpt-4o": {"input_per_million": 5.0, "output_per_million": 15.0},
     "gpt-5": {"input_per_million": 5.0, "output_per_million": 15.0},
-    "gpt-5-1": {"input_per_million": 5.0, "output_per_million": 15.0},
+    "gpt-5.1": {"input_per_million": 5.0, "output_per_million": 15.0},
 }
 
 
@@ -46,6 +55,72 @@ def _cost_for_ingredient_model(model_name: str, input_tokens: int, output_tokens
     input_cost = input_tokens / 1_000_000 * in_price
     output_cost = output_tokens / 1_000_000 * out_price
     return input_cost + output_cost
+
+
+def _cost_for_ingredient_model_with_cached_input(
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+) -> float:
+    """
+    Compute USD cost using actual usage, including cached prompt tokens.
+
+    Note: Cached prompt tokens are typically billed at a discounted multiplier.
+    We keep this configurable because pricing/discounts can vary by model/account.
+    """
+    pricing = _INGREDIENT_MODEL_PRICING.get(model_name)
+    if not pricing:
+        return 0.0
+
+    in_price = float(pricing["input_per_million"])
+    out_price = float(pricing["output_per_million"])
+
+    cached_multiplier = float(os.getenv("OPENAI_CACHED_INPUT_MULTIPLIER", "0.1") or 0.1)
+    if cached_multiplier < 0:
+        cached_multiplier = 0.0
+
+    cached_tokens = max(0, int(cached_tokens or 0))
+    prompt_tokens = max(0, int(prompt_tokens or 0))
+    completion_tokens = max(0, int(completion_tokens or 0))
+
+    non_cached_prompt_tokens = max(0, prompt_tokens - cached_tokens)
+
+    input_cost = (non_cached_prompt_tokens / 1_000_000) * in_price
+    cached_input_cost = (cached_tokens / 1_000_000) * in_price * cached_multiplier
+    output_cost = (completion_tokens / 1_000_000) * out_price
+    return float(input_cost + cached_input_cost + output_cost)
+
+
+def _extract_usage_tokens(raw_msg: Any) -> Tuple[int, int, int]:
+    """
+    Best-effort extraction of (prompt_tokens, completion_tokens, cached_tokens)
+    from LangChain's AIMessage.response_metadata across providers/endpoints.
+    """
+    if raw_msg is None:
+        return 0, 0, 0
+    try:
+        meta = raw_msg.usage_metadata
+        input_tokens = meta["input_tokens"]
+        output_tokens = meta["output_tokens"]
+        cached_tokens = meta["input_token_details"]["cache_read"]
+        return input_tokens, output_tokens, cached_tokens
+    except Exception:
+        return 0, 0, 0
+
+
+def _stable_json_dumps(obj: dict) -> str:
+    """Stable serialization to avoid accidental cache misses."""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _crc32_u32(text: str) -> int:
+    return zlib.crc32(text.encode("utf-8")) & 0xFFFFFFFF
+
+
+def _build_prompt_cache_key(prefix_version: str, model: str, shard: int) -> str:
+    # Keep this stable. Change prefix_version when INGREDIENT_SYSTEM_PROMPT changes.
+    return f"ingredient_extract:{prefix_version}:model={model}:shard={shard}"
 
 
 def find_weight_per_serve(
@@ -226,7 +301,7 @@ def extract_ingredients_direct(
     # Exclude weight so that the same dish/description/cuisine_type/source
     # share a cache entry regardless of requested portion size.
     request_payload = request.model_dump(exclude={"serving_size"})
-    cache_key = json.dumps(request_payload, sort_keys=True)
+    cache_key = _stable_json_dumps(request_payload)
     stored_state = redis_client_ingredient.hgetall(cache_key)
     if stored_state:
         result_raw = stored_state.get("result")
@@ -281,10 +356,51 @@ def extract_ingredients_direct(
     }
     chosen_model = alias_map.get(model_name, model_name)
 
-    _llm_kwargs = {
+    # Human-readable portion/serving description for the runtime JSON
+    if request.serving_size is not None and request:
+        portion_desc = f"{request.serving_size.value}{request.serving_size.unit} for one person"
+    else:
+        portion_desc = "per serve for one person"
+
+    # Build runtime input as compact JSON in the *user* message (dynamic suffix)
+    runtime_input: Dict[str, Any] = {
+        "dish_name": request.dish_name,
+        "description": request.description or None,
+        "cuisine_type": request.cuisine_type or None,
+        "serving_size": (
+            {"value": request.serving_size.value, "unit": request.serving_size.unit}
+            if request.serving_size is not None
+            else None
+        ),
+        "requested_portion_size_text": portion_desc,
+    }
+    runtime_json = _stable_json_dumps(runtime_input)
+
+    messages = [
+        SystemMessage(content=INGREDIENT_SYSTEM_PROMPT),  # static prefix (cacheable)
+        HumanMessage(content=runtime_json),               # dynamic suffix
+    ]
+
+    # Shard prompt_cache_key for higher volume (avoid ~15 req/min overflow per key).
+    shard = 0
+    if INGREDIENT_PROMPT_CACHE_SHARDS > 1:
+        shard = _crc32_u32(cache_key) % INGREDIENT_PROMPT_CACHE_SHARDS
+
+    prompt_cache_key = _build_prompt_cache_key(
+        prefix_version=INGREDIENT_SYSTEM_PROMPT_VERSION,
+        model=chosen_model,
+        shard=shard,
+    )
+
+    _llm_kwargs: Dict[str, Any] = {
         "model": chosen_model,
         "temperature": 0,
         "api_key": openai_api_key,
+        # Prompt caching is implemented on the Responses API.
+        "use_responses_api": True,
+        "prompt_cache_retention": INGREDIENT_PROMPT_CACHE_RETENTION,
+        "request_timeout": 60,
+        "max_retries": 2,
     }
 
     if chosen_model in ["gpt-5", "gpt-5-1"]:
@@ -292,148 +408,59 @@ def extract_ingredients_direct(
 
     model = ChatOpenAI(**_llm_kwargs)
 
-    # Configure model with structured output
-    structured_llm = model.with_structured_output(IngredientExtractionOutput)
+    # Configure model with structured output + include raw for cached_tokens best-effort logging
+    structured_llm = model.with_structured_output(IngredientExtractionOutput, include_raw=True)
 
-    # Construct the prompt
-    # prompt = f"""
-    # You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100g**.
+    resp = structured_llm.invoke(
+        messages,
+        prompt_cache_key=prompt_cache_key,
+        prompt_cache_retention=INGREDIENT_PROMPT_CACHE_RETENTION,
+    )
 
-    # Input:
-    # Dish Name: {request.dish_name}
-    # Description: {request.description or "N/A"}
-    # Cuisine Type: {request.cuisine_type or "N/A"}
+    parsing_error = resp.get("parsing_error") if isinstance(resp, dict) else None
+    if parsing_error:
+        raise parsing_error
 
-    # Task:
-    # 1. Generate a list of ingredients commonly used in the dish, including estimated **amounts** and **units per 100g of the dish**.
-    # 2. Use the cuisine type and description to infer appropriate ingredients, preparation styles, and cooking method.
-    # 3. Keep amounts realistic and ensure units are provided where possible.
-    # 4. Normalize the `name` to the base ingredient without prep adjectives (e.g., "onion", not "chopped onion").
-    # 5. if the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
-
-    # Output must strictly conform to the IngredientExtractionOutput schema.
-    # """
-    # Human-readable portion/serving description for the LLM
-    if request.serving_size is not None:
-        portion_desc = f"{request.serving_size.value}{request.serving_size.unit} for one person"
+    result: IngredientExtractionOutput
+    raw_msg = None
+    if isinstance(resp, dict) and "parsed" in resp:
+        result = resp["parsed"]
+        raw_msg = resp.get("raw")
     else:
-        portion_desc = "per serve for one person"
-
-    prompt = f"""
-                You are a culinary AI agent that receives a food dish name and returns a structured list of ingredients, each with estimated amounts and units per **100 g of the final dish** by default, or per the explicitly requested portion size when provided.
-
-                Input:
-                - Dish Name: {request.dish_name}
-                - Description: {request.description or "N/A"}
-                - Cuisine Type: {request.cuisine_type or "N/A"}
-                - Requested portion size: {portion_desc}
-
-                Your goals:
-                1. First, classify the input into one of two categories:
-
-                a) **Standardized / single-item food** that typically appears in nutrient databases (like USDA/FDC) as its own entry, including:
-                    - Branded commercial products: "7up", "Coca-Cola", "Pepsi", "Sprite", "Nutella", "Red Bull", etc.
-                    - Generic commercial/packaged items: sauces, dips, spreads, dressings, drinks, and similar, for example:
-                        - "hummus"
-                        - "ketchup"
-                        - "mayonnaise"
-                        - "soy sauce"
-                        - "pesto"
-                        - "tahini"
-                        - "peanut butter"
-                        - "ranch dressing"
-                        - "chocolate syrup"
-                        - "cola"
-                    - Also variants that clearly refer to the standard product, e.g. "hummus, commercial", "ketchup, tomato", "soy sauce, reduced sodium", etc.
-
-                b) **Recipe-style dish** that is normally prepared from multiple ingredients (e.g., "chicken curry", "Caesar salad", "spaghetti bolognese", "grilled chicken sandwich").
-
-                Heuristics:
-                - If the name is a short noun phrase that commonly exists as a ready-made packaged food (e.g., "hummus", "ketchup", "mayonnaise"), prefer category (a).
-                - If the user explicitly mentions "homemade", "my recipe", or lists components in the description, treat it as a recipe-style dish (category (b)), even if it could also exist as a packaged product (e.g., "homemade hummus" → recipe-style).
-
-                2. If it is a **standardized / single-item food** (category a):
-                - **Do NOT decompose it** into internal components like water, sugar, chickpeas, oil, etc.
-                - Treat the entire food as a **single ingredient**.
-                - it is important within sub_ingredient decompose it into the base ingredients and the cook method.
-                - Use the dish name itself (normalized only for casing/formatting) as the ingredient name.
-                - When a requested portion size is provided:
-                    - If unit is "per_serve" (or similar), infer a typical serving size from standards for that product (e.g., ~330 ml for a standard cola can) and base the ingredient `amount`/`unit` on that serving.
-                    - If a numeric value and unit are given (e.g., "300 g", "500 ml"), treat the ingredient list as describing exactly that much of the product.
-                - If no portion size is provided, assume 100 g of the product as the base.
-                - Example behavior:
-                    - Dish: "7up" → ingredients: [{{"name": "7up", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "suger", "amount": 100.0, "unit": "g"}}...]}}]
-                    - Dish: "Coca-Cola" → ingredients: [{{"name": "Coca-Cola", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "carbonated water", "amount": 65.0, "unit": "g"}}...,]}}]
-                - In this case, you are **only mapping the product name**, not reconstructing a recipe.
-                - The ingredient list will usually contain **exactly one ingredient** for such items.
-                - Within sub_ingredient decompose it into the base ingredients and the cook method. for example: "hummus, commercial" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "chickpeas", "amount": 45.0, "unit": "g"}}...]}}]
-                - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself while decomposing it into sub_ingredients. for example: "ketchup, commercial" → ingredients: [{{"name": "ketchup", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "tomato", "amount": 45.0, "unit": "g"}}...]}}]
-                - "pizza, commercial" → ingredients: [{{"name": "pizza", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "cheese", "amount": 45.0, "unit": "g"}}..., {{"name": "tomato", "amount": 45.0, "unit": "g"}}...]}}]
-
-                3. If it is a **recipe-style dish** (category b):
-                - Generate a list of ingredients commonly used in the dish.
-                - By default, for each ingredient, estimate the **amount per 100 g of the final dish** and provide a unit (preferably "g" or "ml" where applicable).
-                - If a requested portion size is provided for the dish, you may instead treat the ingredient amounts as describing that portion size, while still keeping them internally consistent.
-                - Use the cuisine type, description, and requested portion size (if any) to infer appropriate ingredients, preparation styles, and (if helpful) cooking methods.
-                - Keep amounts realistic and consistent so that the sum of ingredient amounts is roughly **100 g** of the final dish when no explicit portion is given, or roughly equal to the requested portion size otherwise.
-                - The sum of sub-ingredients amounts should be exactly same as the amount of the parent ingredient.
-
-                Normalization rules:
-                - Normalize the `name` to the **base ingredient** without prep adjectives, unless the cooking method is important:
-                    - Use "onion" instead of "chopped onion"
-                    - Use "tomato" instead of "diced tomato"
-                - Impostant: It is important to capture the cooking method for a non-raw ingredient and append it to food name after a comma. for example:
-                    - "chicken breast, grilled"
-                    - "tomato, boiled"
-                    - "tomato, simmered"
-                    - "meat, roasted"
-                - For ingredients that are raw, just use the base name (e.g., "onion", "tomato", "cucumber").
-
-                4. General rules:
-                - **Never** invent decomposition for clearly branded or generic standardized products that appear as atomic entries in nutrient databases (soft drinks, many sauces, dips, spreads, yogurts, and ready-made items like hummus, ketchup, mayonnaise, soy sauce, etc.).
-                - Only decompose when the input clearly refers to a **dish/recipe** rather than a standardized item, or when the user explicitly indicates it’s homemade.
-                - For multi-ingredient home-style dishes, focus on **typical recipe composition**, not rare variations.
-                - Use realistic ingredient lists (avoid extremely long or exotic lists unless clearly justified by the dish).
-                - Avoid vague names like "spices" or "seasonings" unless absolutely necessary; prefer explicit ingredients such as "cumin", "black pepper", "paprika", etc., when they are clearly typical.
-                - if there is water in the ingredient list, its cook method is "".
-
-                Output:
-                - Output must strictly conform to the `IngredientExtractionOutput` schema.
-                - Ensure that:
-                - `dish_name` is set appropriately.
-                - `ingredients` is a list of ingredient objects with valid `name`, `amount`, and `unit` where possible.
-                - For standardized products (category a), the ingredient list usually contains **exactly one ingredient** representing the product itself while decomposing it into sub_ingredients.
-                - If the ingredient's cook method is provided, provide name with cook method. for example: "chicken breast, grilled" or "tomato, boiled" except for the ingredients that are raw.
-                - If the serving size is per serve for one person, then the amount should be the standard amount for one person. for example: "7up, per serve for one person" → serving size: 330 ml or "pizza, per serve for one person" → serving size: 300 g
-                - within sub_ingredient decompose it into the very base ingredients and the cook method. for example: "hummus, commercial" → ingredients: [{{"name": "hummus", "amount": 100.0, "unit": "g", "sub_ingredients": [{{"name": "chickpeas", "amount": 45.0, "unit": "g"}}...]}}]
-                - for simple ingredients, you should not decompose it into sub_ingredients. for example: "onion" → ingredients: [{{"name": "onion", "amount": 100.0, "unit": "g"}}...] or black pepper, or flour, etc. if sub_ingredients is same as ingredient name, then set sub_ingredients to null.
-                - when decomposing a composite ingredient, you should not decompose it into nutrients, minerals, vitamins, etc.
-                - for ingredients give details about the ingredient in the name. for example: "oil" → can be "vegetable oil" or "olive oil" or "canola oil" or "peanut oil", etc. or you can say "yogurt, plain" or "yogurt, vanilla" or "yogurt, soy", etc.
-
-                Remember:
-                - The main purpose is to provide a clean mapping from the dish to ingredients and mapping ingredients to sub_ingredients, while preserving standardized foods (like 7up and hummus) as atomic single-ingredient items that match nutrient databases, also for these single-ingredient items, you should decompose it into sub_ingredients.
-                """
-
-    # Estimate input tokens
-    input_tokens = _estimate_tokens(prompt, chosen_model)
-
-    # Invoke the model
-    result: IngredientExtractionOutput = structured_llm.invoke(prompt)
+        # Fallback: older langchain versions may not return the dict wrapper.
+        result = resp  # type: ignore[assignment]
 
     # Estimate output tokens based on the structured result JSON
     try:
         result_json = result.model_dump_json()
     except Exception:
         result_json = ""
-    output_tokens = _estimate_tokens(result_json, chosen_model)
 
-    cost_usd = _cost_for_ingredient_model(chosen_model, input_tokens, output_tokens)
-    cost_message = f"""[COST] IngredientExtraction model={chosen_model}
-            input_tokens={input_tokens} output_tokens={output_tokens}
-            cost_usd={cost_usd:.6f}"""
-    logger.info(cost_message)
+    # Prefer actual token usage from the raw provider response (includes cached_tokens).
+    prompt_tokens, completion_tokens, cached_tokens = _extract_usage_tokens(raw_msg)
+
+    # Fall back to estimation if usage isn't available (some providers/endpoints don't return usage).
+    output_tokens = completion_tokens or _estimate_tokens(result_json, chosen_model)
+
+    # Approximate input token count from system + runtime JSON (schema/tool prefix may add additional tokens)
+    input_tokens = prompt_tokens or _estimate_tokens(
+        INGREDIENT_SYSTEM_PROMPT + "\n" + runtime_json, chosen_model
+    )
+
+    cost_usd = _cost_for_ingredient_model_with_cached_input(chosen_model, input_tokens, output_tokens, cached_tokens)
+    logger.info(
+        f"[COST] IngredientExtraction model={chosen_model} "
+        f"input_tokens~={input_tokens} output_tokens~={output_tokens} "
+        f"cached_tokens={cached_tokens} prompt_cache_key={prompt_cache_key} "
+        f"cost_usd~={cost_usd:.6f}"
+    )
 
     cached_results = {"result": result_json, "cost_usd": str(cost_usd)}
     redis_client_ingredient.hmset(cache_key, cached_results)
+    # TTL is optional; best-effort
+    try:
+        redis_client_ingredient.expire(cache_key, INGREDIENT_REDIS_TTL_SECONDS)
+    except Exception:
+        pass
 
     return result, cost_usd

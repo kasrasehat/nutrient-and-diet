@@ -44,7 +44,7 @@ from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
 from app.agents.custom_recipe import recipe_generator, RecipeGeneratorRequest
-from RAG.rag_system import get_rag_cost_summary
+from RAG.rag_system import get_rag_cost_summary, try_extract_single_ingredient_from_dataset
 from RAG.rag_portion import get_conversion_factors_for_query_with_match
 import json
 import uvicorn
@@ -282,9 +282,9 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
         # Step 1: Ingredient extraction with custom direct model
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
-                input_data, model_name="gpt-4.1"
+                input_data, model_name="gpt-5.1"
             )
-        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
         
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
@@ -325,7 +325,7 @@ async def generate_recipe(input_data: IngredientExtractionInput):
     try:
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
-                input_data, model_name="gpt-4.1"
+                input_data, model_name="gpt-5.1"
             )
         cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
         
@@ -477,7 +477,7 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
         # Step 1: Ingredient extraction with custom direct model
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
-                input_data, model_name="gpt-4.1"
+                input_data, model_name="gpt-5.1"
             )
         cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
         
@@ -532,7 +532,7 @@ async def extract_ingredients_label_diets(input_data: IngredientExtractionInput)
         # Step 1: Ingredient extraction with custom direct model
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
-                input_data, model_name="gpt-4.1"
+                input_data, model_name="gpt-5.1"
             )
         cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
 
@@ -640,13 +640,21 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 )
             else:
                 pass
-        
-        # Step 1: Ingredient extraction with custom direct model
-        with timer.step("extract_ingredients_direct"):
-            extracted, ingred_cost_usd = extract_ingredients_direct(
-                request, model_name="gpt5-low"
-            )
-        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt5-low")
+        #
+        # Step 1: Ingredient extraction with dataset single-ingredient shortcut (fast path)
+        with timer.step("try_single_ingredient_from_dataset"):
+            shortcut = try_extract_single_ingredient_from_dataset(request)
+
+        if shortcut is not None:
+            extracted, ingred_cost_usd = shortcut
+            cost_acc.add("try_single_ingredient_from_dataset", float(ingred_cost_usd or 0.0), model="dataset_match")
+        else:
+            # Step 1b: Ingredient extraction with custom direct model
+            with timer.step("extract_ingredients_direct"):
+                extracted, ingred_cost_usd = extract_ingredients_direct(
+                    request, model_name="gpt-5.1"
+                )
+            cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt5-low")
 
         # Step 2: Decompose any composite ingredients
         # flattened_ingredients = await decompose_composite_ingredients(extracted)
@@ -841,7 +849,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
         # 1) Ingredient extraction
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
-                request, model_name="gpt-4.1"
+                request, model_name="gpt-5.1"
             )
         cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
            
