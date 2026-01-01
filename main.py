@@ -640,20 +640,30 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 )
             else:
                 pass
-        #
+        
         # Step 1: Ingredient extraction with dataset single-ingredient shortcut (fast path)
         with timer.step("try_single_ingredient_from_dataset"):
             shortcut = try_extract_single_ingredient_from_dataset(request)
 
         if shortcut is not None:
-            extracted, ingred_cost_usd = shortcut
+            nut_extracted, ingred_cost_usd = shortcut
             cost_acc.add("try_single_ingredient_from_dataset", float(ingred_cost_usd or 0.0), model="dataset_match")
+            with timer.step("extract_ingredients_direct"):
+                extracted, ingred_cost_usd = extract_ingredients_direct(
+                    request, model_name="gpt-5.1"
+                )   
+            cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt5-low")
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            nut_extracted.ingredients[0].amount = total_amount
+
         else:
             # Step 1b: Ingredient extraction with custom direct model
             with timer.step("extract_ingredients_direct"):
                 extracted, ingred_cost_usd = extract_ingredients_direct(
                     request, model_name="gpt-5.1"
                 )
+            
+            nut_extracted = extracted
             cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt5-low")
 
         # Step 2: Decompose any composite ingredients
@@ -676,9 +686,16 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                     for sub_ing in ing.sub_ingredients:
                         sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
 
+            for ing in nut_extracted.ingredients:
+                ing.amount = round(ing.amount * weight_factor, 2)
+                
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * weight_factor, 2)            
+
         
         with timer.step("calculate_dish_nutrients"):
-            nutrients, burning_rate = calculate_dish_nutrients(extracted.dish_name, extracted.ingredients)
+            nutrients, burning_rate = calculate_dish_nutrients(nut_extracted.dish_name, nut_extracted.ingredients)
         total_agent_cost = float(ingred_cost_usd or 0.0)
 
         # 2) RAG cost (embeddings + LLM inside rag_system)
@@ -847,12 +864,31 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
         # ---- CACHE MISS: run full pipeline ----
         # 1) Ingredient extraction
-        with timer.step("extract_ingredients_direct"):
-            extracted, ingred_cost_usd = extract_ingredients_direct(
-                request, model_name="gpt-5.1"
-            )
-        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-4.1")
-           
+        # Step 1: Ingredient extraction with dataset single-ingredient shortcut (fast path)
+        with timer.step("try_single_ingredient_from_dataset"):
+            shortcut = try_extract_single_ingredient_from_dataset(request)
+
+        if shortcut is not None:
+            nut_extracted, ingred_cost_usd = shortcut
+            cost_acc.add("try_single_ingredient_from_dataset", float(ingred_cost_usd or 0.0), model="dataset_match")
+            with timer.step("extract_ingredients_direct"):
+                extracted, ingred_cost_usd = extract_ingredients_direct(
+                    request, model_name="gpt-5.1"
+                )   
+            cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            nut_extracted.ingredients[0].amount = total_amount
+
+        else:
+            # Step 1b: Ingredient extraction with custom direct model
+            with timer.step("extract_ingredients_direct"):
+                extracted, ingred_cost_usd = extract_ingredients_direct(
+                    request, model_name="gpt-5.1"
+                )
+            
+            nut_extracted = extracted
+            cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
+
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
             if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
@@ -871,11 +907,18 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                 if ing.sub_ingredients:
                     for sub_ing in ing.sub_ingredients:
                         sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
-    
+                
+            for ing in nut_extracted.ingredients:
+                    ing.amount = round(ing.amount * weight_factor, 2)
+                    
+                    if ing.sub_ingredients:
+                        for sub_ing in ing.sub_ingredients:
+                            sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
+
         # 2) Nutrient calculation
         with timer.step("calculate_dish_nutrients"):
             nutrients, burning_rate = calculate_dish_nutrients(
-                extracted.dish_name, extracted.ingredients
+                nut_extracted.dish_name, nut_extracted.ingredients
             )
 
         # 3) Rule-based allergen detection

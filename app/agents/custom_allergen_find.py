@@ -178,11 +178,7 @@ ALLERGEN_KEYWORDS: Dict[str, List[str]] = {
         "tvp",
         "soy protein",
     ],
-    "sesame": [
-        "sesame",
-        "tahini",
-        "hummus",
-    ],
+
     "celery": [
         "celery",
         "celeriac",
@@ -206,21 +202,7 @@ ALLERGEN_KEYWORDS: Dict[str, List[str]] = {
         "preservative e227",
         "preservative e228",
     ],
-    "nightshade": [
-        "eggplant",
-        "aubergine",
-        "tomato",
-        "cherry tomato",
-        "sun-dried tomato",
-        "bell pepper",
-        "capsicum",
-        "chili",
-        "chilli",
-        "paprika",
-        "potato",
-    ],
 }
-
 
 
 def detect_allergens(

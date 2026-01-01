@@ -169,6 +169,119 @@ def _estimate_embedding_cost_usd(model_name: str, text: str) -> float:
         return 0.0
 
 
+def _estimate_llm_cost_usd(
+    model_name: str,
+    *,
+    input_text: str,
+    output_text: str,
+    usage: Optional[Dict[str, Any]] = None,
+) -> float:
+    """
+    Estimate LLM cost without mutating the global RAG cost counters.
+    Uses usage tokens if available; falls back to rough estimations.
+    """
+    try:
+        pricing = _RAG_LLM_PRICING.get(model_name)
+        if not pricing:
+            return 0.0
+
+        in_tok = out_tok = 0
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+
+        if in_tok <= 0:
+            in_tok = _estimate_tokens(input_text or "")
+        if out_tok <= 0:
+            out_tok = _estimate_tokens(output_text or "")
+
+        input_cost = (in_tok / 1_000_000.0) * float(pricing["input"])
+        output_cost = (out_tok / 1_000_000.0) * float(pricing["output"])
+        return float(input_cost + output_cost)
+    except Exception:
+        return 0.0
+
+
+def _llm_choose_best_dataset_candidate(
+    *,
+    query: str,
+    refs: List[Dict[str, Any]],
+    model_name: str = "gpt-4o-mini",
+) -> Optional[Dict[str, Any]]:
+    """
+    Use LLM to choose the best candidate from refs for a single query.
+    Expects `refs` items like: {"idx": int, "ingredient_name": str, "food_code": Any, "data_type": str}
+    Returns the chosen ref dict (same shape) or None.
+    """
+    if not refs:
+        return None
+
+    cfg = load_rag_config()
+    system_prompt = (cfg.get("system_prompt") or "").strip()
+    if not system_prompt:
+        return None
+
+    ref_lines = []
+    for r in refs:
+        ref_lines.append(
+            f"{r['idx']}: {r.get('ingredient_name','')}, food_code: {r.get('food_code','')}, data_type: {r.get('data_type','')}"
+        )
+
+    user_prompt = (
+        f"Query: {query}\n\n"
+        "Retrievals (index, ingredient_name, food_code, data_type):\n"
+        + "\n".join(ref_lines)
+        + "\n\n"
+    )
+
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        # Can't call LLM; fallback to first candidate.
+        return refs[0]
+
+    llm = ChatOpenAI(
+        model=model_name,
+        temperature=0.0,
+        openai_api_key=api_key,
+        model_kwargs={"response_format": {"type": "json_object"}},
+    )
+
+    try:
+        resp = llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
+        raw_content = getattr(resp, "content", "") or ""
+        normalized = clean_json_string(str(raw_content))
+        parsed = json.loads(normalized) if normalized else {}
+
+        idx = int(parsed.get("idx", 0))
+        if idx < 0 or idx >= len(refs):
+            idx = 0
+
+        # Try to align by idx (refs are indexed 0..n-1 in construction)
+        chosen = refs[idx]
+
+        # Best-effort validate ingredient_name; if model returned one, prefer it only if it matches ref.
+        ing_name = str(parsed.get("ingredient_name") or "").strip()
+        if ing_name and ing_name != str(chosen.get("ingredient_name") or ""):
+            # keep canonical
+            pass
+
+        # Attach usage if present so caller can estimate cost if desired.
+        usage_meta = getattr(resp, "usage_metadata", None)
+        if not isinstance(usage_meta, dict):
+            resp_meta = getattr(resp, "response_metadata", None)
+            if isinstance(resp_meta, dict):
+                usage_meta = resp_meta.get("token_usage") or resp_meta.get("usage") or None
+
+        chosen = dict(chosen)
+        if isinstance(usage_meta, dict):
+            chosen["_llm_usage"] = usage_meta
+        chosen["_llm_raw_output"] = normalized
+        return chosen
+    except Exception as e:
+        logger.warning(f"LLM candidate selection failed for query={query!r}: {e}")
+        return refs[0]
+
+
 def try_extract_single_ingredient_from_dataset(
     request: IngredientNutrientRequest,
     *,
@@ -196,34 +309,9 @@ def try_extract_single_ingredient_from_dataset(
     # Threshold (env override)
     if similarity_threshold is None:
         try:
-            similarity_threshold = float(os.getenv("SINGLE_INGREDIENT_SIM_THRESHOLD", "0.9"))
+            similarity_threshold = float(os.getenv("SINGLE_INGREDIENT_SIM_THRESHOLD", "0.7"))
         except Exception:
             similarity_threshold = 0.85
-
-    # Resolve requested serving size (amount/unit) using the same logic as main.py (without scaling).
-    serve_cost_usd = 0.0
-    w: float
-    unit: str
-    try:
-        if request.serving_size and request.serving_size.unit in {"g", "ml"}:
-            w = float(request.serving_size.value or 0.0)
-            unit = str(request.serving_size.unit)
-        elif request.serving_size and request.serving_size.unit == "per_serve":
-            from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
-
-            w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
-        else:
-            from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
-
-            w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
-    except Exception:
-        w, unit, serve_cost_usd = 100.0, "g", 0.0
-
-    # Guardrails
-    if w is None or float(w) < 0:
-        w = 100.0
-    if unit not in {"g", "ml"}:
-        unit = "g"
 
     # Vector retrieval (k=1, fetch_k=1)
     state = get_vectordb_state()
@@ -245,8 +333,8 @@ def try_extract_single_ingredient_from_dataset(
             _mmr_search_by_vector,
             vectordb,
             query_vec,
-            1,
-            1,
+            5,
+            5,
         )
     except Exception as e:
         logger.warning(f"single-ingredient shortcut search failed for {dish_name!r}: {e}")
@@ -255,10 +343,32 @@ def try_extract_single_ingredient_from_dataset(
     if not docs:
         return None
 
-    top_doc = docs[0]
-    md = getattr(top_doc, "metadata", {}) or {}
-    candidate = md.get("description") or md.get("_index_col") or getattr(top_doc, "page_content", "") or ""
-    candidate = str(candidate).strip()
+    # Build top-5 candidate refs for the LLM chooser
+    refs: List[Dict[str, Any]] = []
+    for i, d in enumerate(docs[:5]):
+        md = getattr(d, "metadata", {}) or {}
+        desc = md.get("description") or md.get("_index_col") or getattr(d, "page_content", "") or ""
+        desc = str(desc).strip()
+        if not desc:
+            continue
+        refs.append(
+            {
+                "idx": len(refs),
+                "ingredient_name": desc,
+                "food_code": md.get("fdc_id") or "",
+                "data_type": md.get("data_type") or "",
+            }
+        )
+
+    if not refs:
+        return None
+
+    # Choose best candidate via LLM using system prompt from rag_config.yaml
+    chosen_ref = _llm_choose_best_dataset_candidate(query=dish_name, refs=refs, model_name="gpt-4o-mini")
+    if not chosen_ref:
+        return None
+
+    candidate = str(chosen_ref.get("ingredient_name") or "").strip()
     if not candidate:
         return None
 
@@ -277,11 +387,46 @@ def try_extract_single_ingredient_from_dataset(
         )
         return None
 
+    # # Resolve requested serving size (amount/unit) using the same logic as main.py (without scaling).
+    # serve_cost_usd = 0.0
+    # w: float
+    # unit: str
+    # try:
+    #     if request.serving_size and request.serving_size.unit in {"g", "ml"}:
+    #         w = float(request.serving_size.value or 0.0)
+    #         unit = str(request.serving_size.unit)
+    #     elif request.serving_size and request.serving_size.unit == "per_serve":
+    #         from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
+
+    #         w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
+    #     else:
+    #         from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
+
+    #         w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
+    # except Exception:
+    #     w, unit, serve_cost_usd = 100.0, "g", 0.0
+
+    # # Guardrails
+    # if w is None or float(w) < 0:
+    #     w = 100.0
+    # if unit not in {"g", "ml"}:
+    #     unit = "g"    
+
     # Estimate embedding costs (two embedding calls: dish_name + candidate)
     embedding_cost_usd = _estimate_embedding_cost_usd(embedding_model, dish_name) + _estimate_embedding_cost_usd(
         embedding_model, candidate
     )
-    ingred_cost_usd = float(embedding_cost_usd + (serve_cost_usd or 0.0))
+    # Include LLM selection cost (best-effort estimate) without mutating global cost counters.
+    llm_usage = chosen_ref.get("_llm_usage") if isinstance(chosen_ref, dict) else None
+    llm_raw = str(chosen_ref.get("_llm_raw_output") or "") if isinstance(chosen_ref, dict) else ""
+    llm_cost_usd = _estimate_llm_cost_usd(
+        "gpt-4o-mini",
+        input_text=dish_name + "\n" + "\n".join(r.get("ingredient_name", "") for r in refs),
+        output_text=llm_raw,
+        usage=llm_usage if isinstance(llm_usage, dict) else None,
+    )
+
+    ingred_cost_usd = float(embedding_cost_usd + (llm_cost_usd or 0.0))
 
     out = IngredientExtractionOutput(
         dish_name=dish_name,
@@ -290,8 +435,8 @@ def try_extract_single_ingredient_from_dataset(
         ingredients=[
             Ingredient(
                 name=candidate,
-                amount=float(w),
-                unit=unit,  # UnitEnum accepts "g" or "ml"
+                amount=float(0),
+                unit="g",  # UnitEnum accepts "g" or "ml"
                 cook_method=None,
                 sub_ingredients=None,
             )
@@ -300,7 +445,7 @@ def try_extract_single_ingredient_from_dataset(
 
     logger.info(
         f"[SINGLE_ING] HIT dish={dish_name!r} candidate={candidate!r} sim={sim:.4f} "
-        f"amount={w} {unit} cost_usd~={ingred_cost_usd:.6f}"
+        f"cost_usd~={ingred_cost_usd:.6f}"
     )
     return out, ingred_cost_usd
 
