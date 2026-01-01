@@ -340,9 +340,9 @@ async def detect_allergens_llm(
                 continue
             sanitized_original_ing = _sanitize_allergen_id(original_ing)
             if sanitized_original_ing != allergen_id:
-                name = "Contains_" + allergen_id + " (" + sanitized_original_ing + ")"
+                name = "Contains " + allergen_id + " (" + sanitized_original_ing + ")"
             else:
-                name = "Contains_" + sanitized_original_ing
+                name = "Contains " + sanitized_original_ing
 
             if name not in detected_allergens:
                 detected_allergens.add(name)

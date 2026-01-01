@@ -83,6 +83,7 @@ INGREDIENT_SYSTEM_PROMPT: str = """\
             - Use 2 decimals for amounts where needed.
             - To ensure exact equality, adjust ONLY the last item in a list by a small amount
             (≤ 2% of TARGET_TOTAL for top-level lists; ≤ 2% of the parent amount for sub_ingredient lists)
+            - ingredient with negative amount does not have to exist in the list
             so sums match exactly.
             - If TARGET_TOTAL == 0.0, do not introduce non-zero adjustments; keep all amounts exactly 0.0.
 
