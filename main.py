@@ -663,7 +663,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                     request, model_name="gpt-5.1"
                 )
             
-            nut_extracted = extracted
+            nut_extracted = extracted.model_copy(deep=True)
             cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt5-low")
 
         # Step 2: Decompose any composite ingredients
@@ -886,7 +886,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                     request, model_name="gpt-5.1"
                 )
             
-            nut_extracted = extracted
+            nut_extracted = extracted.model_copy(deep=True)
             cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
 
         if extracted.ingredients:

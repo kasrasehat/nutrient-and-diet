@@ -200,7 +200,11 @@ CATEGORY_RULES = {
     "Caffeine": {"mode": "pick", "name": "caffeine"},
 
     # Fats (use your exact preferred keys)
-    "Total Fats": {"mode": "pick", "name": "total fat (nlea)"},
+    "Total Fats": {"mode": "priority", "names": [
+                                               "total fat (nlea)",
+                                               "total lipid (fat)",
+                                        ],
+                                        "preferred_unit": "g"},
     "Saturated Fats": {"mode": "pick", "name": "fatty acids, total saturated"},
     "Monounsaturated Fats": {"mode": "pick", "name": "fatty acids, total monounsaturated"},
     "Polyunsaturated Fats": {"mode": "pick", "name": "fatty acids, total polyunsaturated"},
