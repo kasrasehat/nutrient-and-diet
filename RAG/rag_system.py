@@ -309,7 +309,7 @@ def try_extract_single_ingredient_from_dataset(
     # Threshold (env override)
     if similarity_threshold is None:
         try:
-            similarity_threshold = float(os.getenv("SINGLE_INGREDIENT_SIM_THRESHOLD", "0.6"))
+            similarity_threshold = float(os.getenv("SINGLE_INGREDIENT_SIM_THRESHOLD", "0.7"))
         except Exception:
             similarity_threshold = 0.85
 
