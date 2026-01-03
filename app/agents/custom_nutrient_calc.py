@@ -185,10 +185,10 @@ CATEGORY_RULES = {
 
     # Macros
     "Proteins": {"mode": "pick", "name": "protein"},
-    "Carbohydrates": {"mode": "pick", "name": "carbohydrate, by difference"},
+    "Carbohydrates": {"mode": "priority", "names": ["carbohydrate, by difference", "carbohydrates"], "preferred_unit": "g"},
     
     # "Starches": {"mode": "pick", "name": "starch"},
-    "Fibers": {"mode": "pick", "name": "fiber, total dietary"},
+    "Fibers": {"mode": "priority", "names": ["fiber, total dietary", "Total dietary fiber (AOAC 2011.25)"], "preferred_unit": "g"},
 
     # Sugars
     "Sugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
