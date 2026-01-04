@@ -104,19 +104,19 @@ INGREDIENT_SYSTEM_PROMPT: str = """\
             unless explicitly mentioned.
 
 
-            1) PORTION / TARGET TOTAL (serving size must end in g or ml)
-            Derive TARGET_TOTAL and TARGET_UNIT from “Serving size” in RUNTIME INPUT.
+           1) PORTION / TARGET TOTAL LOGIC (must be followed exactly)
+            Determine the TOTAL amount and unit for the final dish/product using “Requested portion size” in RUNTIME INPUT:
 
-            ALLOWED UNITS
-            - Only "g" and "ml" are allowed as final serving size units.
-
-            A) If Serving size is provided as a positive number with a unit (e.g., 350 g, 500 ml):
+            A) If the user explicitly requests an amount (e.g., "350 g", "500 ml"):
             - Set TARGET_TOTAL = that numeric value
-            - Set TARGET_UNIT = the provided unit
+            - Set TARGET_UNIT = the requested unit
 
-            B) If Serving size is provided as a positive number without a unit:
-            - Set TARGET_TOTAL = that numeric value
-            - Set TARGET_UNIT = "g"
+            B) If the user requests "per_serve" (or equivalent) for ONE person:
+            - Infer a standard single-person serving size for this dish/product
+            (examples: cola ≈ 330 ml; margherita pizza ≈ 300 g; hummus ≈ 50–70 g; ketchup ≈ 15–20 g)
+            - Set TARGET_TOTAL to that serving size
+            - Set TARGET_UNIT accordingly
+            - never return 1g or 1ml as TARGET_TOTAL and TARGET_UNIT when the user requests "per_serve"
 
             ABSOLUTE SUM RULE
             - Sum of all ingredient amounts MUST equal TARGET_TOTAL exactly.

@@ -75,6 +75,27 @@ def _sanitize_name(name: str) -> str:
     return (sanitized.replace("_", " ").strip()) or (name or "")
 
 
+def _validate_serving_size(serving_size: Any) -> None:
+    """
+    Validate serving size payload across all services.
+
+    Requirement:
+      - If serving_size.value <= 0, return error message: "value should be over than 0"
+    """
+    if serving_size is None:
+        return
+    value = getattr(serving_size, "value", None)
+    # In case a request type doesn't have a numeric value, don't block it here.
+    if value is None:
+        return
+    try:
+        if float(value) <= 0:
+            raise HTTPException(status_code=400, detail="value should be over than 0")
+    except (TypeError, ValueError):
+        # If value is not numeric, treat it as invalid.
+        raise HTTPException(status_code=400, detail="value should be over than 0")
+
+
 def _transform_standard_food_ingredients(ingredients: List[Ingredient]) -> List[Ingredient]:
     """
     If there's exactly 1 ingredient with sub_ingredients, it means the LLM recognized
@@ -279,6 +300,7 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
+        _validate_serving_size(input_data.serving_size)
         # Step 1: Ingredient extraction with custom direct model
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
@@ -323,6 +345,7 @@ async def generate_recipe(input_data: IngredientExtractionInput):
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
+        _validate_serving_size(input_data.serving_size)
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
                 input_data, model_name="gpt-5.1"
@@ -474,6 +497,7 @@ async def extract_ingredients_label_allergens(input_data: IngredientExtractionIn
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
+        _validate_serving_size(input_data.serving_size)
         # Step 1: Ingredient extraction with custom direct model
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
@@ -529,6 +553,7 @@ async def extract_ingredients_label_diets(input_data: IngredientExtractionInput)
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
+        _validate_serving_size(input_data.serving_size)
         # Step 1: Ingredient extraction with custom direct model
         with timer.step("extract_ingredients_direct"):
             extracted, ingred_cost_usd = extract_ingredients_direct(
@@ -570,6 +595,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
+        _validate_serving_size(request.serving_size)
         
         logger.info(f"Extracting ingredients and calculating nutrients for dish: {request.dish_name} , source: {request.source}, description: {request.description}, cuisine_type: {request.cuisine_type}")
         state = get_vectordb_state()
@@ -765,6 +791,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
+        _validate_serving_size(request.serving_size)
         logger.info(
             "[PIPELINE] Starting full pipeline for dish=%r source=%r description=%r cuisine=%r",
             request.dish_name,
