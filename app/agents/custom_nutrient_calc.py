@@ -60,11 +60,29 @@ def build_totals_from_batches(all_nutrient_outputs: List[Any]) -> Dict[str, Nutr
     """
     totals: Dict[str, NutrientField] = {}
 
+    # Build priority map from rules to consolidate aliased nutrients
+    priority_map = {}
+    # Access CATEGORY_RULES at runtime; defined later in this module
+    rules = globals().get("CATEGORY_RULES", {})
+    for rule in rules.values():
+        if rule.get("mode") == "priority":
+            names = rule.get("names", [])
+            if names:
+                target = names[0]
+                for n in names:
+                    priority_map[(n or "").strip().lower()] = target
+
     for it in all_nutrient_outputs:
         for f in (getattr(it, "nutrients", None) or []):
             name = f.nutrientName
             unit = f.unit
             value = f.value
+
+            # Apply priority rule: map aliased names to the first name in the list
+            # This sums them up if multiple exist
+            norm_name = (name or "").strip().lower()
+            if norm_name in priority_map:
+                name = priority_map[norm_name]
 
             new_name = name + "(" + unit + ")"
 
