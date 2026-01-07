@@ -1,6 +1,7 @@
 import openai
+import ast
 from openai import OpenAI
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from agents import Agent, Runner, Handoff, Tool, function_tool
 from app.models.schemas import (
     NutrientOutput,
@@ -402,7 +403,141 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
 
 
 
-def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]) -> NutrientOutput:
+def calculate_branded_food_nutrients(
+    dish_name: str,
+    nutrients_str: str
+) -> Tuple[NutrientOutput, float]:
+    """
+    Parse branded food nutrients string, map to target categories,
+    and calculate burning rate.
+    
+    Args:
+        dish_name: Name of the food
+        nutrients_str: String representation of nutrients list (list of dicts)
+        
+    Returns:
+        Tuple[NutrientOutput, float]: (Formatted nutrients, Burning rate)
+    """
+    # 1. Parse string to list of dicts
+    try:
+        raw_nutrients = ast.literal_eval(nutrients_str)
+        if not isinstance(raw_nutrients, list):
+            # Try wrapping in list if it looks like a tuple or single dict
+            if isinstance(raw_nutrients, (dict, tuple)):
+                raw_nutrients = list(raw_nutrients)
+            else:
+                raw_nutrients = []
+    except (ValueError, SyntaxError):
+        # Fallback: try adding brackets if it's just comma-separated dicts
+        try:
+            raw_nutrients = ast.literal_eval(f"[{nutrients_str}]")
+        except (ValueError, SyntaxError):
+            logger.warning(f"Failed to parse nutrients string for {dish_name}")
+            raw_nutrients = []
+
+    # 2. Build index of available nutrients
+    # We can reuse _index_totals logic if we convert raw dicts to NutrientFields first
+    fields: List[NutrientField] = []
+    for item in raw_nutrients:
+        name = str(item.get("nutrient_name", "")).strip()
+        unit = str(item.get("unit", "")).strip()
+        try:
+            val = float(item.get("value", 0.0))
+        except (ValueError, TypeError):
+            val = 0.0
+            
+        fields.append(NutrientField(
+            nutrientName=name,
+            value=val,
+            unit=unit,
+            source="USDA"
+        ))
+    
+    # Create a "totals" dict similar to what build_totals_from_batches produces
+    # Key is "name(unit)"
+    totals: Dict[str, NutrientField] = {}
+    for f in fields:
+        new_name = f.nutrientName + "(" + f.unit + ")"
+        totals[new_name] = f
+        
+    idx = _index_totals(totals)
+    
+    # 3. Apply CATEGORY_RULES
+    final_nutrients: List[NutrientField] = []
+    
+    for category, rule in CATEGORY_RULES.items():
+        mode = rule["mode"]
+        
+        if mode == "pick":
+            name = rule["name"]
+            nf = _get_value(idx, name)
+            if not nf:
+                continue
+            final_nutrients.append(NutrientField(
+                nutrientName=category,
+                value=round(float(nf.value), 3),
+                unit=nf.unit,
+                source=nf.source or "USDA",
+            ))
+            
+        elif mode == "sum":
+            names = rule["names"]
+            preferred_unit = rule.get("preferred_unit")
+            nf_sum = _sum_fields(idx, names, preferred_unit=preferred_unit)
+            if not nf_sum:
+                continue
+            nf_sum.nutrientName = category
+            final_nutrients.append(nf_sum)
+            
+        elif mode == "priority":
+            # For a single ingredient, priority is simple: pick the first match from 'names'
+            names = rule["names"]
+            preferred_unit = rule.get("preferred_unit")
+            
+            chosen_nf = None
+            for cand_name in names:
+                # Find matching field in our index
+                # _get_value handles the fuzzy matching logic
+                nf = _get_value(idx, cand_name)
+                if not nf:
+                    continue
+                    
+                # Check unit preference if specified
+                if preferred_unit is not None:
+                    if _unit_norm(nf.unit) != _unit_norm(preferred_unit):
+                        continue
+                
+                chosen_nf = nf
+                break
+                
+            if chosen_nf:
+                final_nutrients.append(NutrientField(
+                    nutrientName=category,
+                    value=round(float(chosen_nf.value), 3),
+                    unit=chosen_nf.unit,
+                    source=chosen_nf.source or "USDA",
+                ))
+
+    # 4. Calculate Burning Rate
+    # Extract Calories (kcal)
+    calories_nf = next(
+        (n for n in final_nutrients
+         if n.nutrientName == "Calories" and (n.unit or "").lower() in {"kcal", "kcalories", "kcalorie"}),
+        None
+    )
+    consumed_energy = float(calories_nf.value) if calories_nf else 0.0
+
+    MET = 3.5
+    body_weight = 70  # kg
+    burning_rate = round((
+        consumed_energy * 200 / (MET * body_weight * 3.5)
+        if consumed_energy > 0 else 0.0
+    ), 1)
+
+    return NutrientOutput(dish_name=dish_name, nutrients=final_nutrients), burning_rate
+
+
+def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]) -> Tuple[NutrientOutput, float]:
     """
     Calculate total nutrients for a dish given a list of ingredients.
     This is much faster than calculating one by one.
@@ -479,33 +614,3 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
     # 4) Return normalized categories instead of raw totals
     return NutrientOutput(dish_name=dish_name, nutrients=final_nutrients), burning_rate
 
-
-
-    # Duplicating sum logic to be safe and self-contained:
-    # totals: Dict[str, NutrientField] = {}
-    # for it in all_nutrient_outputs:
-    #     for f in (it.nutrients or []):
-    #         name = f.nutrientName
-    #         unit = f.unit
-    #         value = f.value
-    #         new_name = name + "(" + unit + ")"
-    #         if new_name not in totals or (value > 0.005 or name in ["calories", "energy", "caffeine", "total sugars", "total lipid (fat)"]):
-    #             totals[new_name] = NutrientField(
-    #                 nutrientName=name,
-    #                 value=round(f.value, 2),
-    #                 unit=f.unit,
-    #                 source=f.source,
-    #             )
-    #         elif new_name in totals and unit == totals[new_name].unit:
-    #             totals[new_name].value += round(f.value, 2)
-    #         elif new_name in totals and unit != totals[new_name].unit:
-    #              logger.warning(f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}")
-    #         else:
-    #             logger.warning(f"{new_name} not in totals")
-    
-    # consumed_energy = totals.get("energy(kCal)", 0.0).value
-    # MET = 3.5
-    # body_weight = 70 # kg
-    # burning_rate = consumed_energy * 200 / (MET * body_weight *3.5)
-    # return NutrientOutput(dish_name=dish_name, nutrients=list(totals.values())), burning_rate
-    

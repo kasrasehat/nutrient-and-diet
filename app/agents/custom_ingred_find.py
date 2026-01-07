@@ -464,3 +464,110 @@ def extract_ingredients_direct(
         pass
 
     return result, cost_usd
+
+
+def extract_branded_food_ingredients(
+    dish_name: str,
+    ingredients_text: str,
+    serving_size_value: float,
+    serving_size_unit: str,
+    model_name: str = "gpt5-low",
+) -> Tuple[IngredientExtractionOutput, float]:
+    """
+    Extract ingredients from a branded food ingredient statement string.
+    Rules:
+      - Ingredients are listed by weight (descending).
+      - Remove sub-ingredients (content in parentheses/brackets).
+      - Estimate weight for each ingredient summing to serving_size_value.
+    """
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+    
+    alias_map = {
+        "gpt40": "gpt-4o",
+        "gpt-40": "gpt-4o",
+        "gpt4o": "gpt-4o",
+        "gpt4o-mini": "gpt-4o-mini",
+        "gpt-4o-mini": "gpt-4o-mini",
+        "gpt5-low": "gpt-5",
+        "gpt5-medium": "gpt-5",
+        "gpt5-high": "gpt-5",
+        "gpt5-nano": "gpt-5-nano",
+        "gpt-5-nano": "gpt-5-nano",
+        "gpt5-1": "gpt-5-1",
+    }
+    chosen_model = alias_map.get(model_name, model_name)
+
+    _llm_kwargs = {
+        "model": chosen_model,
+        "temperature": 0,
+        "api_key": openai_api_key,
+    }
+    if chosen_model in ["gpt-5", "gpt-5-1"]:
+        _llm_kwargs["reasoning"] = {"effort": "low"}
+
+    model = ChatOpenAI(**_llm_kwargs)
+    structured_llm = model.with_structured_output(IngredientExtractionOutput)
+
+    system_prompt = """
+    You are an expert food scientist. 
+    You are given an ingredient statement from a food label.
+    
+    Your Task:
+    1. Parse the ingredient list.
+    2. Remove any sub-ingredients (text inside parentheses or brackets). Keep only the main ingredient name.
+    3. The ingredients are listed in descending order by weight.
+    4. You are given a Total Serving Size (Value + Unit).
+    5. Estimate the amount/weight of each ingredient such that:
+       - The sum of all ingredient amounts equals the Total Serving Size value (exactly).
+       - The amounts follow the descending order (first ingredient has most weight).
+    6. Return the list of ingredients.
+    
+    Output Format:
+    - dish_name: Use the provided dish name.
+    - ingredients: List of ingredients with 'name', 'amount', 'unit'.
+      - 'unit' should match the Serving Size Unit.
+      - 'sub_ingredients' should be None or empty.
+    """
+
+    user_content = f"""
+    Dish Name: {dish_name}
+    Ingredient Statement: "{ingredients_text}"
+    Total Serving Size: {serving_size_value} {serving_size_unit}
+    """
+
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_content),
+    ]
+
+    try:
+        # Estimate input tokens
+        input_tokens = _estimate_tokens(system_prompt + user_content, chosen_model)
+
+        result: IngredientExtractionOutput = structured_llm.invoke(messages)
+        
+        # Estimate output tokens & cost
+        try:
+            result_json = result.model_dump_json()
+        except Exception:
+            result_json = ""
+            
+        output_tokens = _estimate_tokens(result_json, chosen_model)
+        cost_usd = _cost_for_ingredient_model(chosen_model, input_tokens, output_tokens)
+
+        logger.info(
+            f"[COST] BrandedExtraction model={chosen_model} "
+            f"input_tokens~={input_tokens} output_tokens~={output_tokens} "
+            f"cost_usd~={cost_usd:.6f}"
+        )
+        
+        return result, cost_usd
+
+    except Exception as e:
+        logger.error(f"Failed to extract branded ingredients: {e}")
+        # Return empty/dummy result to avoid crashing
+        # Ideally we should construct a dummy output
+        return IngredientExtractionOutput(
+            dish_name=dish_name, 
+            ingredients=[]
+        ), 0.0

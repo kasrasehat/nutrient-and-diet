@@ -387,31 +387,6 @@ def try_extract_single_ingredient_from_dataset(
         )
         return None
 
-    # # Resolve requested serving size (amount/unit) using the same logic as main.py (without scaling).
-    # serve_cost_usd = 0.0
-    # w: float
-    # unit: str
-    # try:
-    #     if request.serving_size and request.serving_size.unit in {"g", "ml"}:
-    #         w = float(request.serving_size.value or 0.0)
-    #         unit = str(request.serving_size.unit)
-    #     elif request.serving_size and request.serving_size.unit == "per_serve":
-    #         from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
-
-    #         w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
-    #     else:
-    #         from app.agents.custom_ingred_find import find_weight_per_serve  # local import (avoid cycles)
-
-    #         w, unit, serve_cost_usd = find_weight_per_serve(dish_name, model_name="gpt5-low")
-    # except Exception:
-    #     w, unit, serve_cost_usd = 100.0, "g", 0.0
-
-    # # Guardrails
-    # if w is None or float(w) < 0:
-    #     w = 100.0
-    # if unit not in {"g", "ml"}:
-    #     unit = "g"    
-
     # Estimate embedding costs (two embedding calls: dish_name + candidate)
     embedding_cost_usd = _estimate_embedding_cost_usd(embedding_model, dish_name) + _estimate_embedding_cost_usd(
         embedding_model, candidate
@@ -447,7 +422,40 @@ def try_extract_single_ingredient_from_dataset(
         f"[SINGLE_ING] HIT dish={dish_name!r} candidate={candidate!r} sim={sim:.4f} "
         f"cost_usd~={ingred_cost_usd:.6f}"
     )
-    return out, ingred_cost_usd
+    if docs[chosen_ref["idx"]].metadata["data_type"] == "branded_food":
+        from app.agents.custom_ingred_find import extract_branded_food_ingredients
+        from app.agents.custom_nutrient_calc import calculate_branded_food_nutrients
+
+        md = docs[chosen_ref["idx"]].metadata
+        
+        # Parse ingredients
+        try:
+            ss_val = float(md.get("serving_size", 100))
+        except (ValueError, TypeError):
+            ss_val = 100.0
+        ss_unit = str(md.get("serving_size_unit", "g"))
+        
+        ing_out, ing_cost = extract_branded_food_ingredients(
+            dish_name=dish_name,
+            ingredients_text=str(md.get("ingredients", "")),
+            serving_size_value=ss_val,
+            serving_size_unit=ss_unit,
+            model_name="gpt-4o-mini"
+        )
+        
+        # Parse nutrients
+        nut_out, burn_rate = calculate_branded_food_nutrients(
+            dish_name=dish_name,
+            nutrients_str=str(md.get("nutrients", ""))
+        )
+        
+        total_cost = ingred_cost_usd + ing_cost
+        
+        # Return structured objects: (Ingredients, Cost, (Nutrients, BurningRate))
+        return ing_out, total_cost, (nut_out, burn_rate)
+    else:
+        return out, ingred_cost_usd, None
+
 
 # Special fixes where normalized main-name differs from retention key
 SPECIAL_ALIASES = {
