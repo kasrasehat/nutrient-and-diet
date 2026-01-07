@@ -896,16 +896,24 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
             shortcut = try_extract_single_ingredient_from_dataset(request)
 
         if shortcut is not None:
-            nut_extracted, ingred_cost_usd = shortcut
+            nut_extracted, ingred_cost_usd, metadata = shortcut
             cost_acc.add("try_single_ingredient_from_dataset", float(ingred_cost_usd or 0.0), model="dataset_match")
-            with timer.step("extract_ingredients_direct"):
-                extracted, ingred_cost_usd = extract_ingredients_direct(
-                    request, model_name="gpt-5.1"
-                )   
-            cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
-            total_amount = sum([ing.amount for ing in extracted.ingredients])
-            nut_extracted.ingredients[0].amount = total_amount
-
+            if not metadata:
+                with timer.step("extract_ingredients_direct"):
+                    extracted, ingred_cost_usd = extract_ingredients_direct(
+                        request, model_name="gpt-5.1"
+                    )   
+                cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
+                total_amount = sum([ing.amount for ing in extracted.ingredients])
+                nut_extracted.ingredients[0].amount = total_amount
+            else:
+                # metadata is (NutrientOutput, burning_rate) from branded food logic
+                extracted = nut_extracted # The shortcut already provided the structured ingredients
+                nutrients, burning_rate = metadata
+                
+                # Serving size is implicitly handled because branded food extraction 
+                # matches the CSV serving size. We rely on the standard logic below 
+                # to scale from total_amount -> 100g -> requested serve.
         else:
             # Step 1b: Ingredient extraction with custom direct model
             with timer.step("extract_ingredients_direct"):
