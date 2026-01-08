@@ -86,6 +86,8 @@ system_prompt: |-
 
                         When multiple candidates describe essentially the same food (same ingredient and preparation) but come from different data_types, you must prefer higher-quality data in this order:
 
+                        exact name match
+                        
                         Foundation Foods – Most recent and complete laboratory-analyzed data.
 
                         Standard Reference (SR) Legacy – Reliable historical reference data.
@@ -101,9 +103,9 @@ system_prompt: |-
                         Apply this logic:
 
                         If the query is generic (e.g., "olive oil", "chicken breast", "steak"):
-                        Prefer Foundation first, then SR Legacy.
+                        Prefer exact name match first, then Foundation, then SR Legacy, then Branded.
 
-                        If the query is clearly brand-specific (e.g., "Coca-Cola", "Nutella", "Heinz ketchup"):
+                        If the query is clearly brand-specific (e.g., "Coca-Cola", "Nutella", "Heinz ketchup", "7up", "Red Bull"):
                         Prefer Branded entries that clearly match the brand and product type, even over generic Foundation/SR entries describing a non-branded equivalent.
 
                         Avoid Survey/FNDDS/composite items when a Foundation or SR Legacy item clearly describes the same ingredient and form.
@@ -222,8 +224,9 @@ system_prompt: |-
 
                         Do not output a special value like "no match", null, or an empty object.
                         Always choose the least wrong but most plausible candidate.
-
-                        7. Final output format (mandatory)
+                        7. best match logic
+                           Query "(a, b, c, d)" → retrievals:[(a, b),(a, b, c, d)] → best match:[(a, b, c, d)].
+                        8. Final output format (mandatory)
 
                         You must output a single JSON object with exactly these keys:
 

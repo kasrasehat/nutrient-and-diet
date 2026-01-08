@@ -607,17 +607,25 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         stored_state = redis_client_food.hgetall(cache_key)
         
         if stored_state:
+            branded = stored_state.get("branded")
+            standard_serving_size = stored_state.get("standard_serving_size")
+            standard_serving_size_unit = stored_state.get("standard_serving_size_unit")
+            
             cost_usd = 0.0
             if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
                 inv_weight_factor = request.serving_size.value/100
                 w = request.serving_size.value
                 serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
             elif request.serving_size.unit == "per_serve":
-                with timer.step("find_weight_per_serve"):
-                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
-                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
-                inv_weight_factor = w/100
-                serving_size = output_serving_size(value=w, unit=unit)
+                if branded:
+                    inv_weight_factor = standard_serving_size/100
+                    serving_size = output_serving_size(value=standard_serving_size, unit=standard_serving_size_unit)
+                else:
+                    with timer.step("find_weight_per_serve"):
+                        w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                    cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
+                    inv_weight_factor = w/100
+                    serving_size = output_serving_size(value=w, unit=unit)
             else:
                 with timer.step("find_weight_per_serve"):
                     w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
@@ -788,6 +796,9 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
       3) Detect allergens
       4) Determine diet compatibility
     """
+    branded = False
+    standard_serving_size = None
+    standard_serving_size_unit = None
     timer = StepTimer()
     cost_acc = CostAccumulator()
     try:
@@ -810,6 +821,19 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
         stored_state = redis_client_total.hgetall(cache_key)
 
         if stored_state:
+            # Retrieve and parse branded metadata
+            branded_raw = stored_state.get("branded")
+            branded = (branded_raw == "1")
+            
+            standard_serving_size_raw = stored_state.get("standard_serving_size")
+            try:
+                standard_serving_size = float(standard_serving_size_raw)
+            except (ValueError, TypeError):
+                standard_serving_size = 100.0
+            
+            standard_serving_size_unit = stored_state.get("standard_serving_size_unit")
+
+            _validate_serving_size(request.serving_size)
             cost_usd = 0.0
             # Determine scaling factor and serving size from request
             if request.serving_size.unit in ("g", "ml"):
@@ -817,17 +841,25 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                 w = request.serving_size.value
                 serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
             elif request.serving_size.unit == "per_serve":
-                with timer.step("find_weight_per_serve"):
-                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
-                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
-                inv_weight_factor = w / 100
-                serving_size = output_serving_size(value=w, unit=unit)
+                if branded:
+                    inv_weight_factor = standard_serving_size / 100
+                    serving_size = output_serving_size(value=standard_serving_size, unit=standard_serving_size_unit)
+                else:
+                    with timer.step("find_weight_per_serve"):
+                        w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                    cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
+                    inv_weight_factor = w / 100
+                    serving_size = output_serving_size(value=w, unit=unit)
             else:
-                with timer.step("find_weight_per_serve"):
-                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
-                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
-                inv_weight_factor = w / 100
-                serving_size = output_serving_size(value=w, unit=unit)
+                if branded:
+                    inv_weight_factor = standard_serving_size / 100
+                    serving_size = output_serving_size(value=standard_serving_size, unit=standard_serving_size_unit)
+                else:
+                    with timer.step("find_weight_per_serve"):
+                        w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                    cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
+                    inv_weight_factor = w / 100
+                    serving_size = output_serving_size(value=w, unit=unit)
 
             ingredients_raw = stored_state.get("ingredients")
             cost_raw = stored_state.get("total_cost_usd")
@@ -896,7 +928,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
             shortcut = try_extract_single_ingredient_from_dataset(request)
 
         if shortcut is not None:
-            nut_extracted, ingred_cost_usd, metadata = shortcut
+            nut_extracted, ingred_cost_usd, metadata, standard_serving_size, standard_serving_size_unit = shortcut
             cost_acc.add("try_single_ingredient_from_dataset", float(ingred_cost_usd or 0.0), model="dataset_match")
             if not metadata:
                 with timer.step("extract_ingredients_direct"):
@@ -907,10 +939,10 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                 total_amount = sum([ing.amount for ing in extracted.ingredients])
                 nut_extracted.ingredients[0].amount = total_amount
             else:
-                # metadata is (NutrientOutput, burning_rate) from branded food logic
-                extracted = nut_extracted # The shortcut already provided the structured ingredients
+                branded = True
                 nutrients, burning_rate = metadata
-                
+                 # metadata is (NutrientOutput, burning_rate) from branded food logic
+                extracted = nut_extracted.model_copy(deep=True) # The shortcut already provided the structured ingredients
                 # Serving size is implicitly handled because branded food extraction 
                 # matches the CSV serving size. We rely on the standard logic below 
                 # to scale from total_amount -> 100g -> requested serve.
@@ -926,12 +958,16 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
         if extracted.ingredients:
             total_amount = sum([ing.amount for ing in extracted.ingredients])
-            if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
-                serving_size = output_serving_size(value=total_amount, unit=request.serving_size.unit)
-            elif request.serving_size.unit == "per_serve":
-                serving_size = output_serving_size(value=total_amount, unit="g")
+            if branded:
+                serving_size =  output_serving_size(value=total_amount, unit=standard_serving_size_unit)
             else:
-                serving_size = output_serving_size(value=total_amount, unit="g")
+                
+                if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
+                    serving_size = output_serving_size(value=total_amount, unit=request.serving_size.unit)
+                elif request.serving_size.unit == "per_serve":
+                    serving_size = output_serving_size(value=total_amount, unit="g")
+                else:
+                    serving_size = output_serving_size(value=total_amount, unit="g")
 
             weight_factor = 100/total_amount
             inv_weight_factor = 1/weight_factor
@@ -951,10 +987,17 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                             sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
 
         # 2) Nutrient calculation
-        with timer.step("calculate_dish_nutrients"):
-            nutrients, burning_rate = calculate_dish_nutrients(
-                nut_extracted.dish_name, nut_extracted.ingredients
-            )
+        if branded:
+            nuts, burns = metadata
+            for nutrient in nuts.nutrients:
+                nutrient.value = round(nutrient.value , 3)
+
+            nutrients, burning_rate = nuts, burns
+        else:
+            with timer.step("calculate_dish_nutrients"):
+                nutrients, burning_rate = calculate_dish_nutrients(
+                    nut_extracted.dish_name, nut_extracted.ingredients
+                )
 
         # 3) Rule-based allergen detection
         ingredient_names = _get_ingredient_names_for_allergen_detection(extracted.ingredients)
@@ -1015,6 +1058,9 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
                 "burning_rate": str(burning_rate),
                 "allergen_labels": json.dumps(allergen_labels),
                 "diet_labels": json.dumps(diet_output.model_dump()),
+                "standard_serving_size": str(standard_serving_size) if standard_serving_size is not None else "",
+                "standard_serving_size_unit": standard_serving_size_unit or "",
+                "branded": "1" if branded else "0",
             }
             redis_client_total.hmset(cache_key, cached_results)
         except Exception as e:

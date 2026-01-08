@@ -301,8 +301,9 @@ def try_extract_single_ingredient_from_dataset(
     """
     if not isinstance(request, IngredientNutrientRequest):
         return None
-
-    dish_name = str(getattr(request, "dish_name", "") or "").strip()
+    
+    dish_name_original = str(getattr(request, "dish_name", "") or "").strip()
+    dish_name = str(getattr(request, "dish_name", "") or "").strip().lower()
     if not dish_name:
         return None
 
@@ -347,7 +348,7 @@ def try_extract_single_ingredient_from_dataset(
     refs: List[Dict[str, Any]] = []
     for i, d in enumerate(docs[:5]):
         md = getattr(d, "metadata", {}) or {}
-        desc = md.get("description") or md.get("_index_col") or getattr(d, "page_content", "") or ""
+        desc = md.get("description").lower() or md.get("_index_col") or getattr(d, "page_content", "") or ""
         desc = str(desc).strip()
         if not desc:
             continue
@@ -368,7 +369,7 @@ def try_extract_single_ingredient_from_dataset(
     if not chosen_ref:
         return None
 
-    candidate = str(chosen_ref.get("ingredient_name") or "").strip()
+    candidate = str(chosen_ref.get("ingredient_name") or "").strip().lower()
     if not candidate:
         return None
 
@@ -380,9 +381,9 @@ def try_extract_single_ingredient_from_dataset(
         logger.warning(f"single-ingredient shortcut similarity failed for {dish_name!r}: {e}")
         return None
 
-    if sim < float(similarity_threshold or 0.0):
+    if sim < float(similarity_threshold or 0.0) or dish_name.lower() not in candidate.lower():
         logger.info(
-            f"[SINGLE_ING] miss dish={dish_name!r} candidate={candidate!r} "
+            f"[SINGLE_ING] miss dish={dish_name_original!r} candidate={candidate!r} "
             f"sim={sim:.4f} threshold={similarity_threshold}"
         )
         return None
@@ -417,9 +418,10 @@ def try_extract_single_ingredient_from_dataset(
             )
         ],
     )
+    fdc_id = docs[chosen_ref["idx"]].metadata["fdc_id"]
 
     logger.info(
-        f"[SINGLE_ING] HIT dish={dish_name!r} candidate={candidate!r} sim={sim:.4f} "
+        f"[SINGLE_ING] HIT dish={dish_name_original!r} candidate={candidate!r} fdc_id={fdc_id!r} sim={sim:.4f} "
         f"cost_usd~={ingred_cost_usd:.6f}"
     )
     if docs[chosen_ref["idx"]].metadata["data_type"] == "branded_food":
@@ -450,11 +452,13 @@ def try_extract_single_ingredient_from_dataset(
         )
         
         total_cost = ingred_cost_usd + ing_cost
-        
+        serving_size = ss_val
+        serving_size_unit = ss_unit
+
         # Return structured objects: (Ingredients, Cost, (Nutrients, BurningRate))
-        return ing_out, total_cost, (nut_out, burn_rate)
+        return ing_out, total_cost, (nut_out, burn_rate), serving_size, serving_size_unit
     else:
-        return out, ingred_cost_usd, None
+        return out, ingred_cost_usd, None, None, None
 
 
 # Special fixes where normalized main-name differs from retention key

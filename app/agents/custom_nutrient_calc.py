@@ -74,7 +74,64 @@ def build_totals_from_batches(all_nutrient_outputs: List[Any]) -> Dict[str, Nutr
                     priority_map[(n or "").strip().lower()] = target
 
     for it in all_nutrient_outputs:
-        for f in (getattr(it, "nutrients", None) or []):
+        # Ensure every ingredient has an Energy/Calories nutrient.
+        # If missing, compute kcal from macros:
+        #   Calories (kcal) = (9×fat_g) + (4×protein_g) + (4×carb_g) + (7×alcohol_g)
+        # Missing components default to 0.
+        nutrient_list: List[Any] = list(getattr(it, "nutrients", None) or [])
+
+        def _to_grams(val: Any, unit: Any) -> float:
+            try:
+                x = float(val or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+            u = str(unit or "").strip().lower()
+            if u in {"g", "gram", "grams"}:
+                return x
+            if u in {"mg", "milligram", "milligrams"}:
+                return x / 1000.0
+            if u in {"µg", "ug", "mcg", "microgram", "micrograms"}:
+                return x / 1_000_000.0
+            # Non-mass units (kcal, iu, etc.) not convertible here
+            return 0.0
+
+        def _find_first_grams(names: List[str]) -> float:
+            wanted = {n.strip().lower() for n in names if n}
+            for nf in nutrient_list:
+                n = (getattr(nf, "nutrientName", "") or "").strip().lower()
+                if n in wanted:
+                    return _to_grams(getattr(nf, "value", 0.0), getattr(nf, "unit", ""))
+            return 0.0
+
+        energy_names = [
+            "energy",
+            "energy (atwater general factors)",
+            "energy (atwater specific factors)",
+        ]
+        has_energy = any(
+            (getattr(nf, "nutrientName", "") or "").strip().lower() in set(energy_names)
+            for nf in nutrient_list
+        )
+        if not has_energy:
+            fat_g = _find_first_grams(["total lipid (fat)", "total fat (nlea)"])
+            protein_g = _find_first_grams(["protein"])
+            carb_g = _find_first_grams(["carbohydrate, by difference", "carbohydrates"])
+            alcohol_g = _find_first_grams(["alcohol, ethyl", "alcohol"])
+            kcal = (9.0 * fat_g) + (4.0 * protein_g) + (4.0 * carb_g) + (7.0 * alcohol_g)
+            try:
+                nutrient_list.append(
+                    NutrientField(
+                        nutrientName="energy",
+                        value=round(float(kcal), 3),
+                        unit="kCal",
+                        source="USDA",
+                    )
+                )
+            except Exception:
+                # If schema validation rejects it, skip adding.
+                pass
+
+        for f in nutrient_list:
             name = f.nutrientName
             unit = f.unit
             value = f.value
@@ -370,47 +427,24 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
         elif mode == "priority":
             names = rule["names"]
             preferred_unit = rule.get("preferred_unit")
-            total_val = 0.0
-            unit = None
-            source = None
-            found_any = False
+            # IMPORTANT: use idx (already built from totals) so it includes injected Energy
+            # and any name canonicalization from build_totals_from_batches().
+            chosen_nf: Optional[NutrientField] = None
+            for cand_name in names:
+                nf = _get_value(idx, cand_name, preferred_unit=preferred_unit)
+                if nf:
+                    chosen_nf = nf
+                    break
 
-            # For 'priority' we work per ingredient:
-            # for each ingredient output, pick the first available nutrient
-            # from the ordered 'names' list (respecting preferred_unit if given),
-            # then sum those chosen values across all ingredients.
-            for it in all_nutrient_outputs:
-                chosen_nf: Optional[NutrientField] = None
-
-                for cand_name in names:
-                    for nf in getattr(it, "nutrients", []) or []:
-                        if _norm(nf.nutrientName) != _norm(cand_name):
-                            continue
-                        if preferred_unit is not None:
-                            if _unit_norm(nf.unit) != _unit_norm(preferred_unit):
-                                continue
-                        chosen_nf = nf
-                        break
-                    if chosen_nf:
-                        break
-
-                if not chosen_nf:
-                    continue
-
-                found_any = True
-                total_val += float(chosen_nf.value)
-                unit = chosen_nf.unit if unit is None else unit
-                source = chosen_nf.source if source is None else source
-
-            if not found_any:
+            if not chosen_nf:
                 continue
 
             results.append(
                 NutrientField(
                     nutrientName=category,
-                    value=round(total_val, 3),
-                    unit=unit or (preferred_unit or ""),
-                    source=source or "USDA",
+                    value=round(float(chosen_nf.value), 3),
+                    unit=chosen_nf.unit or (preferred_unit or ""),
+                    source=chosen_nf.source or "USDA",
                 )
             )
 
