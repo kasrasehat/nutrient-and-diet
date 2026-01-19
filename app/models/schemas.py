@@ -529,6 +529,10 @@ class IngredientNutrientRequest(BaseModel):
     )
 
     
+class IngredientNutrientRequestList(BaseModel):
+    items: List[IngredientNutrientRequest]
+
+
 class ExtractAndCalculateNutrient(BaseModel):
     ingredients: IngredientExtractionOutput
     nutrients: NutrientOutput

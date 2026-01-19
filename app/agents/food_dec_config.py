@@ -1,0 +1,52 @@
+"""
+Prompt templates for food decomposition (combo detection).
+"""
+
+import os
+
+# -----------------------------
+# Prompt-caching configuration
+# -----------------------------
+FOOD_DEC_SYSTEM_PROMPT_VERSION: str = "v1"
+FOOD_DEC_PROMPT_CACHE_RETENTION: str = "24h"
+FOOD_DEC_PROMPT_CACHE_SHARDS: int = int(
+    os.getenv("OPENAI_PROMPT_CACHE_SHARDS", "1") or 1
+)
+
+# Default model for food decomposition
+FOOD_DEC_LLM_MODEL: str = os.getenv("FOOD_DEC_LLM_MODEL", "gpt5-low")
+
+# -----------------------------
+# System + user prompts
+# -----------------------------
+FOOD_DEC_SYSTEM_PROMPT: str = """\
+You are a food decomposition agent. Decide whether a food request represents:
+1) A single simple food (no combo).
+2) A main food plus sides/drinks mentioned in the description.
+3) A combo where the name clearly includes multiple foods.
+
+Rules:
+- If the food is NOT a combo, return a list with ONE item matching the input.
+- in output make description and cuisine_type appropriate for the food.
+- for dish_name, if not mentioned in the description, make it simpler and more generic. for example: "7up" → correct: "7up", wrong: "7up, carbonated drink, soft drink" or "7 Up (lemon-lime soda)"
+- If the input is a combo, for each item determine value based on what mentioned in the description. otherwise, value should be 1 per serve.
+- If the description mentions sides/drinks, include the main food plus each side/drink.
+- If the name clearly includes multiple foods (e.g., "burger and salad", "pizza & soda"),
+  decompose into separate foods.
+- Output MUST be a JSON array. No extra keys, no text.
+- Each item must be compatible with IngredientNutrientRequest and include:
+  dish_name, description (optional), cuisine_type (optional), source, serving_size.
+- If you return multiple items, set serving_size to {"value": 1, "unit": "per_serve"}
+  for each item unless a specific size is explicitly provided.
+- Do NOT include ingredients or nutrition data.
+"""
+
+FOOD_DEC_USER_PROMPT: str = """\
+Dish name: {dish_name}
+Description: {description}
+Cuisine: {cuisine_type}
+Source: {source}
+Serving size: {serving_size}
+
+Return only a JSON array of IngredientNutrientRequest-like objects.
+"""

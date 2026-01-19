@@ -231,7 +231,7 @@ async def detect_diets(input_data: FoodLabelingInput) -> Tuple[DietLabelingOutpu
     labels = []
     for diet_name, res in diet_results.items():
         if _normalize_yes_no(res.get("result")) == "yes":
-            labels.append(f"{diet_name}-Friendly")
+            labels.append(f"{diet_name}")
     output = DietLabelingOutput(diet_labels=labels)
 
     # Estimate output tokens and cost (approximate)

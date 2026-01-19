@@ -2,12 +2,13 @@ from fastapi import FastAPI, HTTPException, UploadFile, File
 from contextlib import asynccontextmanager
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 import openai
+import asyncio
 import os
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
 from agents.usage import Usage
 from agents.items import ModelResponse
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from difflib import SequenceMatcher
 from logging_config import get_logger, LOG_DIR, _write_run_log
 from app.models.schemas import (
@@ -15,6 +16,7 @@ from app.models.schemas import (
     IngredientExtractionOutput,
     Ingredient,
     SubIngredient,
+    NutrientField,
     NutrientOutput,
     NutrientCalculationInput,
     IngredientNutrientRequest,
@@ -43,6 +45,7 @@ from app.agents.custom_allergen_labeling import detect_allergens_llm
 from app.agents.custom_nutrient_calc import calculate_dish_nutrients
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
+from app.agents.custom_food_decomposer import food_decomposer
 from app.agents.custom_recipe import recipe_generator, RecipeGeneratorRequest
 from RAG.rag_system import get_rag_cost_summary, try_extract_single_ingredient_from_dataset
 from RAG.rag_portion import get_conversion_factors_for_query_with_match
@@ -179,54 +182,54 @@ def _get_ingredient_names_for_allergen_detection(ingredients: List[Ingredient]) 
 
     return names
 
-# -------- Cost computation helpers --------
+# # -------- Cost computation helpers --------
 
-# USD prices per 1M tokens (approximate; update to match your account)
-MODEL_PRICING: Dict[str, Dict[str, float]] = {
-    # All agents in this app are configured to use gpt-4.1
-    "gpt-4.1": {
-        "input_per_million": 5.0,   # $5.00 / 1M input tokens
-        "output_per_million": 15.0, # $15.00 / 1M output tokens
-    },
-}
-
-
-def _sum_usage(responses: List[ModelResponse]) -> Usage:
-    """Aggregate token usage across all model responses from an agent run."""
-    total = Usage()
-    for r in responses:
-        total.add(r.usage)
-    return total
+# # USD prices per 1M tokens (approximate; update to match your account)
+# MODEL_PRICING: Dict[str, Dict[str, float]] = {
+#     # All agents in this app are configured to use gpt-4.1
+#     "gpt-4.1": {
+#         "input_per_million": 5.0,   # $5.00 / 1M input tokens
+#         "output_per_million": 15.0, # $15.00 / 1M output tokens
+#     },
+# }
 
 
-def _cost_for_model(model_name: Any, usage: Usage) -> Dict[str, Any]:
-    """
-    Compute USD cost for a given model + Usage.
-    Returns a dict with model, token counts, and cost breakdown.
-    """
-    model_name_str = str(model_name)
-    pricing = MODEL_PRICING.get(model_name_str)
-    data: Dict[str, Any] = {
-        "model": model_name_str,
-        "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens,
-        "input_cost": None,
-        "output_cost": None,
-        "total_cost": None,
-    }
-    if not pricing:
-        return data
+# def _sum_usage(responses: List[ModelResponse]) -> Usage:
+#     """Aggregate token usage across all model responses from an agent run."""
+#     total = Usage()
+#     for r in responses:
+#         total.add(r.usage)
+#     return total
 
-    in_price = pricing["input_per_million"]
-    out_price = pricing["output_per_million"]
 
-    input_cost = usage.input_tokens / 1_000_000 * in_price
-    output_cost = usage.output_tokens / 1_000_000 * out_price
+# def _cost_for_model(model_name: Any, usage: Usage) -> Dict[str, Any]:
+#     """
+#     Compute USD cost for a given model + Usage.
+#     Returns a dict with model, token counts, and cost breakdown.
+#     """
+#     model_name_str = str(model_name)
+#     pricing = MODEL_PRICING.get(model_name_str)
+#     data: Dict[str, Any] = {
+#         "model": model_name_str,
+#         "input_tokens": usage.input_tokens,
+#         "output_tokens": usage.output_tokens,
+#         "input_cost": None,
+#         "output_cost": None,
+#         "total_cost": None,
+#     }
+#     if not pricing:
+#         return data
 
-    data["input_cost"] = input_cost
-    data["output_cost"] = output_cost
-    data["total_cost"] = input_cost + output_cost
-    return data
+#     in_price = pricing["input_per_million"]
+#     out_price = pricing["output_per_million"]
+
+#     input_cost = usage.input_tokens / 1_000_000 * in_price
+#     output_cost = usage.output_tokens / 1_000_000 * out_price
+
+#     data["input_cost"] = input_cost
+#     data["output_cost"] = output_cost
+#     data["total_cost"] = input_cost + output_cost
+#     return data
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -287,6 +290,454 @@ async def decompose_composite_ingredients(extracted: IngredientExtractionOutput)
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Decomposer failed: {str(e)}")
+
+
+def _merge_nutrients(outputs: List[NutrientOutput], dish_name: str) -> NutrientOutput:
+    totals: Dict[tuple[str, str], NutrientField] = {}
+    order: List[tuple[str, str]] = []
+    for output in outputs:
+        for nf in output.nutrients:
+            key = (str(nf.nutrientName).strip().lower(), str(nf.unit))
+            if key not in totals:
+                totals[key] = NutrientField(
+                    nutrientName=nf.nutrientName,
+                    value=float(nf.value),
+                    unit=nf.unit,
+                    source=nf.source,
+                )
+                order.append(key)
+            else:
+                totals[key].value = float(totals[key].value) + float(nf.value)
+
+    merged = []
+    for key in order:
+        nf = totals[key]
+        nf.value = round(float(nf.value), 3)
+        merged.append(nf)
+    return NutrientOutput(dish_name=dish_name, nutrients=merged)
+
+
+def _combine_serving_sizes(
+    results: List[ExtractAndLabelAndCalculateNutrient],
+    fallback: Optional[output_serving_size],
+) -> output_serving_size:
+    units = [res.serving_size.unit for res in results if res.serving_size]
+    values = [res.serving_size.value for res in results if res.serving_size]
+    if units and all(u == units[0] for u in units):
+        total_value = round(sum(float(v) for v in values), 1)
+        return output_serving_size(value=total_value, unit=units[0])
+    if fallback is not None:
+        return fallback
+    if results:
+        return results[0].serving_size
+    return output_serving_size(value=0.0, unit="g")
+
+
+def _combine_combo_results(
+    request: IngredientNutrientRequest,
+    results: List[ExtractAndLabelAndCalculateNutrient],
+) -> ExtractAndLabelAndCalculateNutrient:
+    
+    combined_ingredients: List[Ingredient] = []
+    if len(results) == 1:
+        return results[0]
+    
+    # Main dish is always the first item; all other dishes become composite ingredients
+    # whose sub_ingredients are that dish's ingredients.
+    main_res = results[0]
+    main_dish_name = main_res.ingredients.dish_name
+
+    # Start with main dish's own ingredients
+    combined_ingredients.extend(main_res.ingredients.ingredients)
+
+    def _subingredients_from_dish(res: ExtractAndLabelAndCalculateNutrient) -> List[SubIngredient]:
+        subs: List[SubIngredient] = []
+        for ing in (res.ingredients.ingredients or []):
+            if ing.sub_ingredients:
+                # Flatten one level: keep the already-extracted sub_ingredients (most detailed).
+                subs.extend(list(ing.sub_ingredients))
+            else:
+                # Fall back to a single sub-ingredient line.
+                subs.append(
+                    SubIngredient(
+                        name=ing.name,
+                        amount=float(ing.amount or 0.0),
+                        unit=ing.unit or "g",
+                        cook_method=ing.cook_method,
+                    )
+                )
+        return subs
+
+    def _rollup_amount_unit(subs: List[SubIngredient]) -> tuple[Optional[float], Optional[Any]]:
+        if not subs:
+            return None, None
+        units = [s.unit for s in subs if getattr(s, "unit", None)]
+        # if units and all(u == units[0] for u in units):
+        if units:
+            total = sum(float(s.amount or 0.0) for s in subs)
+            return round(total, 2), units[0]
+        return None, None
+
+    # Add each additional dish as a composite ingredient in the main dish.
+    for res in results[1:]:
+        subs = _subingredients_from_dish(res)
+        amt, unit = _rollup_amount_unit(subs)
+        combined_ingredients.append(
+            Ingredient(
+                name=res.ingredients.dish_name,
+                amount=amt,
+                unit=unit,
+                cook_method=None,
+                sub_ingredients=subs or None,
+            )
+        )
+
+    allergens: set[str] = set()
+    diets: Optional[set[str]] = None
+    nutrient_outputs: List[NutrientOutput] = []
+    total_burning_rate = 0.0
+
+    for res in results:
+        nutrient_outputs.append(res.nutrients)
+        total_burning_rate += float(res.burning_rate or 0.0)
+        allergens.update(res.allergen_labels.allergen_labels or [])
+        diet_set = set(res.diet_labels.diet_labels or [])
+        diets = diet_set if diets is None else diets.intersection(diet_set)
+
+    if diets is None:
+        diets = set()
+
+    fallback_serving_size = None
+    if request.serving_size and request.serving_size.unit in ("g", "ml"):
+        fallback_serving_size = output_serving_size(
+            value=request.serving_size.value,
+            unit=request.serving_size.unit,
+        )
+
+    serving_size = _combine_serving_sizes(results, fallback_serving_size)
+
+    combined_output = IngredientExtractionOutput(
+        dish_name=main_dish_name,
+        ingredients=combined_ingredients,
+        description=request.description,
+        cuisine_type=request.cuisine_type,
+    )
+
+    combined_nutrients = _merge_nutrients(nutrient_outputs, request.dish_name)
+    combined_allergens = AllergenLabelingOutput(allergen_labels=sorted(allergens))
+    combined_diets = DietLabelingOutput(diet_labels=sorted(diets))
+
+    return ExtractAndLabelAndCalculateNutrient(
+        ingredients=combined_output,
+        allergen_labels=combined_allergens,
+        diet_labels=combined_diets,
+        nutrients=combined_nutrients,
+        burning_rate=round(total_burning_rate, 1),
+        serving_size=serving_size,
+    )
+
+
+async def _run_full_pipeline_for_request(
+    request: IngredientNutrientRequest,
+    timer: StepTimer,
+    cost_acc: CostAccumulator,
+    *,
+    include_rag_cost: bool = True,
+) -> ExtractAndLabelAndCalculateNutrient:
+    _validate_serving_size(request.serving_size)
+    logger.info(
+        "[PIPELINE] Starting full pipeline for dish=%r source=%r description=%r cuisine=%r",
+        request.dish_name,
+        request.source,
+        request.description,
+        request.cuisine_type,
+    )
+
+    branded = False
+    standard_serving_size = None
+    standard_serving_size_unit = None
+
+    state = get_vectordb_state()
+    redis_client_total = state["redis_client_total"]
+
+    # Exclude weight so that different requested portion sizes
+    # for the same dish share the same cached base result.
+    request_payload = request.model_dump(exclude={"serving_size"})
+    cache_key = json.dumps(request_payload, sort_keys=True)
+    stored_state = redis_client_total.hgetall(cache_key)
+
+    if stored_state:
+        # Retrieve and parse branded metadata
+        branded_raw = stored_state.get("branded")
+        branded = (branded_raw == "1")
+        
+        standard_serving_size_raw = stored_state.get("standard_serving_size")
+        try:
+            standard_serving_size = float(standard_serving_size_raw)
+        except (ValueError, TypeError):
+            standard_serving_size = 100.0
+        
+        standard_serving_size_unit = stored_state.get("standard_serving_size_unit")
+
+        cost_usd = 0.0
+        # Determine scaling factor and serving size from request
+        if request.serving_size.unit in ("g", "ml"):
+            inv_weight_factor = request.serving_size.value / 100
+            w = request.serving_size.value
+            serving_size = output_serving_size(value=w, unit=request.serving_size.unit)
+        elif request.serving_size.unit == "per_serve":
+            if branded:
+                inv_weight_factor = standard_serving_size / 100
+                serving_size = output_serving_size(value=standard_serving_size, unit=standard_serving_size_unit)
+            else:
+                with timer.step("find_weight_per_serve"):
+                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
+                inv_weight_factor = w / 100
+                serving_size = output_serving_size(value=w, unit=unit)
+        else:
+            if branded:
+                inv_weight_factor = standard_serving_size / 100
+                serving_size = output_serving_size(value=standard_serving_size, unit=standard_serving_size_unit)
+            else:
+                with timer.step("find_weight_per_serve"):
+                    w, unit, cost_usd = find_weight_per_serve(request.dish_name, model_name="gpt5-low")
+                cost_acc.add("find_weight_per_serve", cost_usd, model="gpt5-low")
+                inv_weight_factor = w / 100
+                serving_size = output_serving_size(value=w, unit=unit)
+
+        ingredients_raw = stored_state.get("ingredients")
+        cost_raw = stored_state.get("total_cost_usd")
+        nutrients_raw = stored_state.get("nutrients for 100g")
+        burning_rate_raw = stored_state.get("burning_rate")
+        allergens_raw = stored_state.get("allergen_labels")
+        diet_raw = stored_state.get("diet_labels")
+
+        if (
+            ingredients_raw
+            and cost_raw
+            and nutrients_raw
+            and burning_rate_raw
+            and allergens_raw
+            and diet_raw
+        ):
+            extracted = IngredientExtractionOutput.model_validate_json(ingredients_raw)
+            nutrients = NutrientOutput.model_validate_json(nutrients_raw)
+            ingred_cost_usd = float(cost_raw)
+            burning_rate = float(burning_rate_raw)
+
+            # Apply standard food transformation if needed
+            transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+            extracted.ingredients = transformed_ingredients
+
+            allergen_list = json.loads(allergens_raw)
+            allergen_output = AllergenLabelingOutput(allergen_labels=allergen_list)
+
+            diet_dict = json.loads(diet_raw)
+            diet_output = DietLabelingOutput.model_validate(diet_dict)
+
+            # Scale ingredients and nutrients back to requested amount.
+            for ing in extracted.ingredients:
+                ing.amount = round(ing.amount * inv_weight_factor, 2)
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
+
+            for nutrient in nutrients.nutrients:
+                nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+
+            burning_rate = round(burning_rate * inv_weight_factor, 1)
+            total_cost_usd = ingred_cost_usd + cost_usd
+            cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
+
+            logger.info(
+                "[CACHE] /extract-ingredients-label-and-calculate-nutrients HIT "
+                f"dish={extracted.dish_name!r} total_cost_usd={total_cost_usd:.6f}"
+            )
+            logger.info("****************************************************************************************************")
+            logger.info("****************************************************************************************************")
+
+            return ExtractAndLabelAndCalculateNutrient(
+                ingredients=extracted,
+                allergen_labels=allergen_output,
+                diet_labels=diet_output,
+                nutrients=nutrients,
+                burning_rate=burning_rate,
+                serving_size=serving_size,
+            )
+
+    # ---- CACHE MISS: run full pipeline ----
+    # 1) Ingredient extraction
+    # Step 1: Ingredient extraction with dataset single-ingredient shortcut (fast path)
+    with timer.step("try_single_ingredient_from_dataset"):
+        shortcut = try_extract_single_ingredient_from_dataset(request)
+
+    if shortcut is not None:
+        nut_extracted, ingred_cost_usd, metadata, standard_serving_size, standard_serving_size_unit = shortcut
+        cost_acc.add("try_single_ingredient_from_dataset", float(ingred_cost_usd or 0.0), model="dataset_match")
+        if not metadata:
+            with timer.step("extract_ingredients_direct"):
+                extracted, ingred_cost_usd = extract_ingredients_direct(
+                    request, model_name="gpt-5.1"
+                )   
+            cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
+            total_amount = sum([ing.amount for ing in extracted.ingredients])
+            nut_extracted.ingredients[0].amount = total_amount
+        else:
+            branded = True
+            nutrients, burning_rate = metadata
+             # metadata is (NutrientOutput, burning_rate) from branded food logic
+            extracted = nut_extracted.model_copy(deep=True) # The shortcut already provided the structured ingredients
+            # Serving size is implicitly handled because branded food extraction 
+            # matches the CSV serving size. We rely on the standard logic below 
+            # to scale from total_amount -> 100g -> requested serve.
+
+    else:
+        # Step 1b: Ingredient extraction with custom direct model
+        with timer.step("extract_ingredients_direct"):
+            extracted, ingred_cost_usd = extract_ingredients_direct(
+                request, model_name="gpt-5.1"
+            )
+
+        nut_extracted = extracted.model_copy(deep=True)
+        cost_acc.add("extract_ingredients_direct", ingred_cost_usd, model="gpt-5.1")
+
+    if extracted.ingredients:
+        total_amount = sum([ing.amount for ing in extracted.ingredients])
+        if branded:
+            serving_size =  output_serving_size(value=total_amount, unit=standard_serving_size_unit)
+        else:
+            
+            if request.serving_size.unit == "g" or request.serving_size.unit == "ml":
+                serving_size = output_serving_size(value=total_amount, unit=request.serving_size.unit)
+            elif request.serving_size.unit == "per_serve":
+                serving_size = output_serving_size(value=total_amount, unit="g")
+            else:
+                serving_size = output_serving_size(value=total_amount, unit="g")
+
+        weight_factor = 100/total_amount
+        inv_weight_factor = 1/weight_factor
+
+        for ing in extracted.ingredients:
+            ing.amount = round(ing.amount * weight_factor, 2)
+
+            if ing.sub_ingredients:
+                for sub_ing in ing.sub_ingredients:
+                    sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
+
+        for ing in nut_extracted.ingredients:
+                ing.amount = round(ing.amount * weight_factor, 2)
+                
+                if ing.sub_ingredients:
+                    for sub_ing in ing.sub_ingredients:
+                        sub_ing.amount = round(sub_ing.amount * weight_factor, 2)
+
+    # 2) Nutrient calculation
+    if branded:
+        nuts, burns = metadata
+        for nutrient in nuts.nutrients:
+            nutrient.value = round(nutrient.value , 3)
+
+        nutrients, burning_rate = nuts, burns
+    else:
+        with timer.step("calculate_dish_nutrients"):
+            nutrients, burning_rate = calculate_dish_nutrients(
+                nut_extracted.dish_name, nut_extracted.ingredients
+            )
+
+    # 3) Rule-based allergen detection
+    ingredient_names = _get_ingredient_names_for_allergen_detection(extracted.ingredients)
+
+    if ingredient_names:
+        with timer.step("detect_allergens_llm"):
+            allergen_detection, allergen_cost_usd = await detect_allergens_llm(
+                dish_name=extracted.dish_name,
+                ingredients=ingredient_names,
+            )
+        cost_acc.add("detect_allergens_llm", allergen_cost_usd, model="allergen_labeling")
+        allergen_labels = allergen_detection.get("allergens", [])
+    else:
+        allergen_labels = []
+
+    # 4) Diet labeling via cached detector
+    with timer.step("detect_diets"):
+        diet_output, diet_cost_usd = await detect_diets(
+            FoodLabelingInput(
+                dish_name=extracted.dish_name,
+                ingredients=extracted.ingredients,
+            )
+        )
+    cost_acc.add("detect_diets", diet_cost_usd, model="diet_labeling")
+
+    # ---- COST COMPUTATION (ingredients + diet + RAG) ----
+    total_agent_cost = float(ingred_cost_usd or 0.0) + float(diet_cost_usd or 0.0) + float(allergen_cost_usd or 0.0)
+
+    rag_cost = {"rag_total_cost_usd": 0.0}
+    rag_total = 0.0
+    if include_rag_cost:
+        rag_cost = get_rag_cost_summary(reset=True)
+        rag_total = float(rag_cost.get("rag_total_cost_usd", 0.0) or 0.0)
+        cost_acc.add("rag_total_cost_usd", rag_total, model="rag")
+    total_cost_usd = total_agent_cost + rag_total
+
+    # Apply standard food transformation if needed (before caching)
+    transformed_ingredients = _transform_standard_food_ingredients(extracted.ingredients)
+    transformed_output = IngredientExtractionOutput(
+        dish_name=extracted.dish_name,
+        ingredients=transformed_ingredients,
+        description=extracted.description,
+        cuisine_type=extracted.cuisine_type
+    )
+
+    logger.info(
+        "[COST] Full pipeline /extract-ingredients-label-and-calculate-nutrients "
+        f"dish={transformed_output.dish_name!r} "
+        f"ingredient_model_cost_usd={float(ingred_cost_usd or 0.0):.6f} "
+        f"diet_model_cost_usd={float(diet_cost_usd or 0.0):.6f} "
+        f"rag_cost={rag_cost} "
+        f"TOTAL={total_cost_usd:.6f} USD"
+    )
+
+    # Cache results per 100 g of dish
+    try:
+        cached_results = {
+            "ingredients": json.dumps(transformed_output.model_dump()),
+            "total_cost_usd": str(total_cost_usd),
+            "nutrients for 100g": json.dumps(nutrients.model_dump()),
+            "burning_rate": str(burning_rate),
+            "allergen_labels": json.dumps(allergen_labels),
+            "diet_labels": json.dumps(diet_output.model_dump()),
+            "standard_serving_size": str(standard_serving_size) if standard_serving_size is not None else "",
+            "standard_serving_size_unit": standard_serving_size_unit or "",
+            "branded": "1" if branded else "0",
+        }
+        redis_client_total.hmset(cache_key, cached_results)
+    except Exception as e:
+        logger.warning(f"Redis hmset failed in full pipeline cache: {e}")
+
+    # Use transformed ingredients for the final response
+    extracted = transformed_output
+
+    # Scale to requested serve
+    for ing in extracted.ingredients:
+        ing.amount = round(ing.amount * inv_weight_factor, 2)
+        if ing.sub_ingredients:
+            for sub_ing in ing.sub_ingredients:
+                sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
+
+    for nutrient in nutrients.nutrients:
+        nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+
+    burning_rate = round(burning_rate * inv_weight_factor, 1)
+
+    return ExtractAndLabelAndCalculateNutrient(
+        ingredients=extracted,
+        allergen_labels=AllergenLabelingOutput(allergen_labels=allergen_labels),
+        diet_labels=diet_output,
+        nutrients=nutrients,
+        burning_rate=burning_rate,
+        serving_size=serving_size,
+    )
 
 
 # Route to redirect root to API documentation
@@ -796,6 +1247,197 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
       3) Detect allergens
       4) Determine diet compatibility
     """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        decomposed_requests, food_dec_cost_usd = food_decomposer(request)
+        if food_dec_cost_usd:
+            cost_acc.add("food_decomposer", float(food_dec_cost_usd), model="food_decomposer_llm")
+        decomposed_items = decomposed_requests.items
+        if len(decomposed_items) > 1:
+            async def _run_item(item: IngredientNutrientRequest):
+                item_timer = StepTimer()
+                item_cost = CostAccumulator()
+                result = await _run_full_pipeline_for_request(
+                    item,
+                    item_timer,
+                    item_cost,
+                    include_rag_cost=True,
+                )
+                return result, item_cost
+
+            results_with_costs = await asyncio.gather(
+                *[_run_item(item) for item in decomposed_items]
+            )
+            results = []
+            for idx, (result, item_cost) in enumerate(results_with_costs, start=1):
+                results.append(result)
+                cost_acc.add(
+                    f"combo_item_{idx}_{result.ingredients.dish_name}_total_cost_usd",
+                    item_cost.total_cost(),
+                    model="combo",
+                )
+
+            return _combine_combo_results(request, results)
+
+        return await _run_full_pipeline_for_request(request, timer, cost_acc, include_rag_cost=True)
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Full pipeline failed: {str(e)}")
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
+
+@app.post("/filter-ingredients", response_model=SearchFoodResponse)
+async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
+    """
+    Find the most similar USDA food descriptions for a given free‑text query.
+    Uses the precomputed search_dataset.json built from food.csv.
+
+    Semantics:
+    - First, find all foods in the dataset that match the query (substring match on the
+      lowercased description) and compute a similarity score for each.
+    - Sort all matches by similarity (highest first).
+    - Paginate over this sorted list of matches, where `page_size` defines how many
+      matches are returned per page.
+    - `total_elements` is the total number of matching foods across the whole dataset,
+      and `total_pages` is derived from this count and `page_size`.
+    """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        query = (request.query or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="Query must not be empty.")
+
+        logger.info(f"finding most similar food names for query: {query!r}")
+
+        state = get_vectordb_state()
+        search_dataset = state.get("search_dataset") or {}
+        food_names: List[str] = state.get("food_names") 
+        lowercase_food_names: List[str] = state.get("lowercase_food_names")
+
+        if not search_dataset or not food_names:
+            raise HTTPException(
+                status_code=500,
+                detail="Search dataset is not loaded. Please ensure search_dataset.json exists.",
+            )
+
+        q_lower = query.lower()
+        page = request.page
+        page_size = request.page_size
+
+        # 1) Find all matching foods across the whole dataset and score them
+        scored: List[tuple[float, str]] = []
+        for name, name_lower in zip(food_names, lowercase_food_names):
+            if q_lower in name_lower:
+                score = _string_similarity(q_lower, name_lower)
+                scored.append((score, name))
+
+        total_matches = len(scored)
+
+        # No matches at all
+        if total_matches == 0:
+            return SearchFoodResponse(
+                query=query,
+                results=[],
+                pagable={
+                    "page": page,
+                    "page_size": page_size,
+                    "found_elements": 0,
+                    "total_elements": 0,
+                    "total_pages": 0,
+                },
+            )
+
+        # 2) Sort all matches by similarity (highest first)
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        # 3) Compute pagination over the full list of matches
+        total_pages = (total_matches + page_size - 1) // page_size
+
+        # If requested page is beyond the available pages, return empty result set
+        if page > total_pages:
+            return SearchFoodResponse(
+                query=query,
+                results=[],
+                pagable={
+                    "page": page,
+                    "page_size": page_size,
+                    "found_elements": 0,
+                    "total_elements": total_matches,
+                    "total_pages": total_pages,
+                },
+            )
+
+        start_idx = (page - 1) * page_size
+        end_idx = min(start_idx + page_size, total_matches)
+        page_scored = scored[start_idx:end_idx]
+
+        results: List[FoodSearchResult] = []
+        for score, name in page_scored:
+            meta = search_dataset.get(name)
+            if not meta:
+                continue
+            results.append(
+                FoodSearchResult(
+                    description=name,
+                    data_type=str(meta.get("data_type", "")),
+                    fdc_id=str(meta.get("fdc_id", "")),
+                    score=round(float(score), 4),
+                )
+            )
+
+        return SearchFoodResponse(
+            query=query,
+            results=results,
+            pagable={
+                "page": page,
+                "page_size": page_size,
+                "found_elements": len(results),
+                "total_elements": total_matches,
+                "total_pages": total_pages,
+            },
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"/search-food failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
+
+
+@app.post("/conversion-factors", response_model=ConversionFactorsResponse)
+async def conversion_factors(request: ConversionFactorsRequest) -> ConversionFactorsResponse:
+    """
+    Return the permitted conversion-factor units for a given ingredient/food name.
+    Reuses the same vector-db portion lookup used elsewhere in the app.
+    """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        name = (request.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Name must not be empty.")
+
+        logger.info(f"getting conversion factors for name: {name!r}")
+        with timer.step("get_conversion_factors_for_query_with_match"):
+            matched_name, factors = get_conversion_factors_for_query_with_match(name)
+        factors.extend(["ml", "g"])
+        return ConversionFactorsResponse(name=(matched_name or name), conversion_factors=factors)
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
+
+@app.post("/extract-Combo-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
+async def extract_Combo_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
+    """
+    Full pipeline:
+      1) Extract ingredients
+      2) Calculate nutrients
+      3) Detect allergens
+      4) Determine diet compatibility
+    """
     branded = False
     standard_serving_size = None
     standard_serving_size_unit = None
@@ -1095,147 +1737,6 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
 
-@app.post("/filter-ingredients", response_model=SearchFoodResponse)
-async def filter_ingredients(request: SearchFoodRequest) -> SearchFoodResponse:
-    """
-    Find the most similar USDA food descriptions for a given free‑text query.
-    Uses the precomputed search_dataset.json built from food.csv.
-
-    Semantics:
-    - First, find all foods in the dataset that match the query (substring match on the
-      lowercased description) and compute a similarity score for each.
-    - Sort all matches by similarity (highest first).
-    - Paginate over this sorted list of matches, where `page_size` defines how many
-      matches are returned per page.
-    - `total_elements` is the total number of matching foods across the whole dataset,
-      and `total_pages` is derived from this count and `page_size`.
-    """
-    timer = StepTimer()
-    cost_acc = CostAccumulator()
-    try:
-        query = (request.query or "").strip()
-        if not query:
-            raise HTTPException(status_code=400, detail="Query must not be empty.")
-
-        logger.info(f"finding most similar food names for query: {query!r}")
-
-        state = get_vectordb_state()
-        search_dataset = state.get("search_dataset") or {}
-        food_names: List[str] = state.get("food_names") 
-        lowercase_food_names: List[str] = state.get("lowercase_food_names")
-
-        if not search_dataset or not food_names:
-            raise HTTPException(
-                status_code=500,
-                detail="Search dataset is not loaded. Please ensure search_dataset.json exists.",
-            )
-
-        q_lower = query.lower()
-        page = request.page
-        page_size = request.page_size
-
-        # 1) Find all matching foods across the whole dataset and score them
-        scored: List[tuple[float, str]] = []
-        for name, name_lower in zip(food_names, lowercase_food_names):
-            if q_lower in name_lower:
-                score = _string_similarity(q_lower, name_lower)
-                scored.append((score, name))
-
-        total_matches = len(scored)
-
-        # No matches at all
-        if total_matches == 0:
-            return SearchFoodResponse(
-                query=query,
-                results=[],
-                pagable={
-                    "page": page,
-                    "page_size": page_size,
-                    "found_elements": 0,
-                    "total_elements": 0,
-                    "total_pages": 0,
-                },
-            )
-
-        # 2) Sort all matches by similarity (highest first)
-        scored.sort(key=lambda x: x[0], reverse=True)
-
-        # 3) Compute pagination over the full list of matches
-        total_pages = (total_matches + page_size - 1) // page_size
-
-        # If requested page is beyond the available pages, return empty result set
-        if page > total_pages:
-            return SearchFoodResponse(
-                query=query,
-                results=[],
-                pagable={
-                    "page": page,
-                    "page_size": page_size,
-                    "found_elements": 0,
-                    "total_elements": total_matches,
-                    "total_pages": total_pages,
-                },
-            )
-
-        start_idx = (page - 1) * page_size
-        end_idx = min(start_idx + page_size, total_matches)
-        page_scored = scored[start_idx:end_idx]
-
-        results: List[FoodSearchResult] = []
-        for score, name in page_scored:
-            meta = search_dataset.get(name)
-            if not meta:
-                continue
-            results.append(
-                FoodSearchResult(
-                    description=name,
-                    data_type=str(meta.get("data_type", "")),
-                    fdc_id=str(meta.get("fdc_id", "")),
-                    score=round(float(score), 4),
-                )
-            )
-
-        return SearchFoodResponse(
-            query=query,
-            results=results,
-            pagable={
-                "page": page,
-                "page_size": page_size,
-                "found_elements": len(results),
-                "total_elements": total_matches,
-                "total_pages": total_pages,
-            },
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"/search-food failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        _write_run_log(timer, cost_acc, LOG_DIR)
-
-
-@app.post("/conversion-factors", response_model=ConversionFactorsResponse)
-async def conversion_factors(request: ConversionFactorsRequest) -> ConversionFactorsResponse:
-    """
-    Return the permitted conversion-factor units for a given ingredient/food name.
-    Reuses the same vector-db portion lookup used elsewhere in the app.
-    """
-    timer = StepTimer()
-    cost_acc = CostAccumulator()
-    try:
-        name = (request.name or "").strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Name must not be empty.")
-
-        logger.info(f"getting conversion factors for name: {name!r}")
-        with timer.step("get_conversion_factors_for_query_with_match"):
-            matched_name, factors = get_conversion_factors_for_query_with_match(name)
-        factors.extend(["ml", "g"])
-        return ConversionFactorsResponse(name=(matched_name or name), conversion_factors=factors)
-    finally:
-        _write_run_log(timer, cost_acc, LOG_DIR)
 
 @app.get("/health")
 def health_check():
