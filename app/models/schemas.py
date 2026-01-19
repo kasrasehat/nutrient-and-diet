@@ -344,11 +344,41 @@ class Ingredient_all_units(BaseModel):
     )
 
 
+class Ingredient_all_units_with_id(BaseModel):
+    id: int = Field(description="Stable ingredient ID provided by the client")
+    name: str = Field(description="Name of the ingredient (simple or composite)")
+    amount: Optional[float] = Field(default=None, description="Estimated amount per serving")
+    unit: Optional[UnitEnum_all_units] = Field(default=None, description="Unit of measurement")
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
+    sub_ingredients: Optional[List[SubIngredient]] = Field(
+        default=None,
+        description="List of sub-ingredients if this is a composite ingredient"
+    )
+
+
 class Ingredient(BaseModel):
     name: str = Field(description="Name of the ingredient (simple or composite)")
     amount: Optional[float] = Field(default=None, description="Estimated amount per serving")
     unit: Optional[UnitEnum ] = Field(default=None, description="Unit of measurement")
     # NEW: cooking metadata at ingredient level
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
+    sub_ingredients: Optional[List[SubIngredient]] = Field(
+        default=None,
+        description="List of sub-ingredients if this is a composite ingredient"
+    )
+
+
+class Ingredient_with_id(BaseModel):
+    id: int = Field(description="Stable ingredient ID provided by the client")
+    name: str = Field(description="Name of the ingredient (simple or composite)")
+    amount: Optional[float] = Field(default=None, description="Estimated amount per serving")
+    unit: Optional[UnitEnum] = Field(default=None, description="Unit of measurement, e.g., 'g', 'ml'")
     cook_method: Optional[CookMethodEnum] = Field(
         default=None,
         description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
@@ -477,6 +507,29 @@ class NutrientCalculationInput(BaseModel):
         "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS", None
     ]
     ingredients: List[Ingredient_all_units]
+
+
+class IngredientsNutrientInput(BaseModel):
+    source: Literal[
+        "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS", None
+    ] = Field(default="USDA", description="Source of the food data")
+    cuisine_type: Optional[str] = None
+    ingredients: List[Ingredient_all_units_with_id]
+
+
+class IngredientExtractionOutputWithId(BaseModel):
+    ingredients: List[Ingredient_with_id] = Field(description="List of ingredients with ids")
+
+
+class ExtractAndLabelAndCalculateNutrientWithId(BaseModel):
+    ingredients: IngredientExtractionOutputWithId
+    cuisine_type: Optional[str] = None
+    allergen_labels: "AllergenLabelingOutput"
+    diet_labels: "DietLabelingOutput"
+    nutrients: NutrientOutput
+    burning_rate: float
+    serving_size: output_serving_size
 
 
 class NutrientCalculationServiceOutput(BaseModel):

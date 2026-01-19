@@ -260,11 +260,11 @@ CATEGORY_RULES = {
     },
 
     # Macros
-    "Proteins": {"mode": "pick", "name": "protein"},
-    "Carbohydrates": {"mode": "priority", "names": ["carbohydrate, by difference", "carbohydrates"], "preferred_unit": "g"},
+    "Protein": {"mode": "pick", "name": "protein"},
+    "Carbohydrate": {"mode": "priority", "names": ["carbohydrate, by difference", "carbohydrates"], "preferred_unit": "g"},
     
     # "Starches": {"mode": "pick", "name": "starch"},
-    "Fibers": {"mode": "priority", "names": ["fiber, total dietary", "Total dietary fiber (AOAC 2011.25)"], "preferred_unit": "g"},
+    "Fiber": {"mode": "priority", "names": ["fiber, total dietary", "Total dietary fiber (AOAC 2011.25)"], "preferred_unit": "g"},
 
     # Sugars
     "Sugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
@@ -276,15 +276,15 @@ CATEGORY_RULES = {
     "Caffeine": {"mode": "pick", "name": "caffeine"},
 
     # Fats (use your exact preferred keys)
-    "Total Fats": {"mode": "priority", "names": [
+    "Total Fat": {"mode": "priority", "names": [
                                                "total fat (nlea)",
                                                "total lipid (fat)",
                                         ],
                                         "preferred_unit": "g"},
-    "Saturated Fats": {"mode": "pick", "name": "fatty acids, total saturated"},
-    "Monounsaturated Fats": {"mode": "pick", "name": "fatty acids, total monounsaturated"},
-    "Polyunsaturated Fats": {"mode": "pick", "name": "fatty acids, total polyunsaturated"},
-    "Trans Fats": {"mode": "pick", "name": "fatty acids, total trans"},
+    "Saturated Fat": {"mode": "pick", "name": "fatty acids, total saturated"},
+    "Monounsaturated Fat": {"mode": "pick", "name": "fatty acids, total monounsaturated"},
+    "Polyunsaturated Fat": {"mode": "pick", "name": "fatty acids, total polyunsaturated"},
+    "Trans Fat": {"mode": "pick", "name": "fatty acids, total trans"},
 
     # Omega groups
     "Omega-3 Fatty Acids": {
@@ -504,6 +504,57 @@ def calculate_branded_food_nutrients(
             unit=unit,
             source="USDA"
         ))
+
+    # Ensure Energy exists; derive from macros if missing.
+    # Calories (kcal) = (9×fat_g) + (4×protein_g) + (4×carb_g) + (7×alcohol_g)
+    def _to_grams(val: Any, unit: Any) -> float:
+        try:
+            x = float(val or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        u = str(unit or "").strip().lower()
+        if u in {"g", "gram", "grams"}:
+            return x
+        if u in {"mg", "milligram", "milligrams"}:
+            return x / 1000.0
+        if u in {"µg", "ug", "mcg", "microgram", "micrograms"}:
+            return x / 1_000_000.0
+        return 0.0
+
+    def _find_first_grams(names: List[str]) -> float:
+        wanted = {n.strip().lower() for n in names if n}
+        for nf in fields:
+            n = (getattr(nf, "nutrientName", "") or "").strip().lower()
+            if n in wanted:
+                return _to_grams(getattr(nf, "value", 0.0), getattr(nf, "unit", ""))
+        return 0.0
+
+    energy_names = [
+        "energy",
+        "energy (atwater general factors)",
+        "energy (atwater specific factors)",
+    ]
+    has_energy = any(
+        (getattr(nf, "nutrientName", "") or "").strip().lower() in set(energy_names)
+        for nf in fields
+    )
+    if not has_energy:
+        fat_g = _find_first_grams(["total lipid (fat)", "total fat (nlea)"])
+        protein_g = _find_first_grams(["protein"])
+        carb_g = _find_first_grams(["carbohydrate, by difference", "carbohydrates"])
+        alcohol_g = _find_first_grams(["alcohol, ethyl", "alcohol"])
+        kcal = (9.0 * fat_g) + (4.0 * protein_g) + (4.0 * carb_g) + (7.0 * alcohol_g)
+        try:
+            fields.append(
+                NutrientField(
+                    nutrientName="energy",
+                    value=round(float(kcal), 3),
+                    unit="kCal",
+                    source="USDA",
+                )
+            )
+        except Exception:
+            pass
     
     # Create a "totals" dict similar to what build_totals_from_batches produces
     # Key is "name(unit)"
@@ -616,7 +667,7 @@ def calculate_dish_nutrients(dish_name: str, ingredients: List[SimpleIngredient]
 
     for ing in ingredients:
         name = ing.name
-        amount = round(ing.amount * weight_factor, 3)
+        amount = round(ing.amount * weight_factor, 2)
         unit = ing.unit
         # query = ing.name +', '+ ing.cook_method
 

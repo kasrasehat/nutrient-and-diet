@@ -19,6 +19,10 @@ from app.models.schemas import (
     NutrientField,
     NutrientOutput,
     NutrientCalculationInput,
+    IngredientsNutrientInput,
+    Ingredient_with_id,
+    IngredientExtractionOutputWithId,
+    ExtractAndLabelAndCalculateNutrientWithId,
     IngredientNutrientRequest,
     FoodLabelingInput,
     AllergenLabelingOutput,
@@ -323,7 +327,7 @@ def _combine_serving_sizes(
 ) -> output_serving_size:
     units = [res.serving_size.unit for res in results if res.serving_size]
     values = [res.serving_size.value for res in results if res.serving_size]
-    if units and all(u == units[0] for u in units):
+    if units and all(u == units[0] or u in ["g", "ml"] for u in units):
         total_value = round(sum(float(v) for v in values), 1)
         return output_serving_size(value=total_value, unit=units[0])
     if fallback is not None:
@@ -375,7 +379,7 @@ def _combine_combo_results(
         # if units and all(u == units[0] for u in units):
         if units:
             total = sum(float(s.amount or 0.0) for s in subs)
-            return round(total, 2), units[0]
+            return round(total, 1), units[0]
         return None, None
 
     # Add each additional dish as a composite ingredient in the main dish.
@@ -953,6 +957,144 @@ async def serving_size_calculator(input_data: NutrientCalculationInput) -> outpu
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
     
+@app.post("/ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrientWithId)
+async def ingredients_label_and_calculate_nutrients(input_data: IngredientsNutrientInput):
+    """
+    Full pipeline when ingredients are already provided (no dish_name/description):
+      1) Convert unusual units to grams where possible
+      2) Compute serving size (sum of converted weights)
+      3) Calculate nutrients
+      4) Detect allergens
+      5) Determine diet compatibility
+    """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        dish_name = "custom_ingredients"
+
+        ingredient_names: List[str] = []
+        weights: List[float] = []
+        units: List[str] = []
+
+        for ingredient in input_data.ingredients:
+            if ingredient.amount is not None and ingredient.unit is not None:
+                ingredient_names.append(ingredient.name)
+                weights.append(float(ingredient.amount))
+                units.append(ingredient.unit.value if hasattr(ingredient.unit, "value") else str(ingredient.unit))
+
+        converted_results: List[List[Any]] = []
+        if ingredient_names and weights and units:
+            from RAG.rag_portion import unit_convertor
+            with timer.step("unit_convertor"):
+                converted_results, convert_cost_usd = unit_convertor(
+                    text_queries=ingredient_names,
+                    weights=weights,
+                    units=units,
+                    k=1,
+                    fetch_k=1,
+                    model_name="gpt-4o-mini",
+                )
+            if convert_cost_usd:
+                cost_acc.add("unit_convertor", float(convert_cost_usd), model="gpt-4o-mini")
+
+        # Build converted ingredient lists (normalized to grams where possible)
+        from app.models.schemas import UnitEnum
+        converted_ingredients: List[Ingredient] = []
+        converted_ingredients_with_id: List[Ingredient_with_id] = []
+        total_weight_g = 0.0
+
+        for i, ing in enumerate(input_data.ingredients):
+            amount = ing.amount
+            unit_val = ing.unit.value if hasattr(ing.unit, "value") else str(ing.unit)
+            unit_enum = None
+            converted_weight = None
+
+            if i < len(converted_results) and converted_results[i]:
+                converted_weight = converted_results[i][-1]
+
+            if isinstance(converted_weight, (int, float)) and converted_weight > 0:
+                amount = float(converted_weight)
+                unit_enum = UnitEnum.gram
+                total_weight_g += float(converted_weight)
+            else:
+                # Fallback: keep original amount if it's already in grams/ml
+                try:
+                    unit_enum = UnitEnum(str(unit_val))
+                except Exception:
+                    unit_enum = UnitEnum.gram
+                try:
+                    if amount is not None and str(unit_val).lower() in {"g", "gram", "grams", "ml", "milliliter", "milliliters"}:
+                        total_weight_g += float(amount)
+                except Exception:
+                    pass
+
+            if amount is None:
+                amount = 0.0
+
+            converted_ingredients.append(
+                Ingredient(
+                    name=ing.name,
+                    amount=float(amount),
+                    unit=unit_enum,
+                    cook_method=getattr(ing, "cook_method", None),
+                    sub_ingredients=None,
+                )
+            )
+            converted_ingredients_with_id.append(
+                Ingredient_with_id(
+                    id=int(ing.id),
+                    name=ing.name,
+                    amount=float(amount),
+                    unit=unit_enum,
+                    cook_method=getattr(ing, "cook_method", None),
+                    sub_ingredients=None,
+                )
+            )
+
+        serving_size = output_serving_size(value=round(total_weight_g, 1), unit="g")
+
+        # Calculate nutrients
+        with timer.step("calculate_dish_nutrients"):
+            nutrients, burning_rate = calculate_dish_nutrients(dish_name, converted_ingredients)
+
+        # Allergen detection
+        ingredient_names_for_allergens = _get_ingredient_names_for_allergen_detection(converted_ingredients)
+        if ingredient_names_for_allergens:
+            with timer.step("detect_allergens_llm"):
+                detection, allergen_cost_usd = await detect_allergens_llm(
+                    dish_name=dish_name,
+                    ingredients=ingredient_names_for_allergens,
+                )
+            cost_acc.add("detect_allergens_llm", allergen_cost_usd, model="allergen_labeling")
+            allergens = detection.get("allergens", [])
+        else:
+            allergens = []
+
+        # Diet labeling
+        with timer.step("detect_diets"):
+            diet_output, diet_cost_usd = await detect_diets(
+                FoodLabelingInput(dish_name=dish_name, ingredients=converted_ingredients)
+            )
+        cost_acc.add("detect_diets", diet_cost_usd, model="diet_labeling")
+
+       
+        extracted_with_id = IngredientExtractionOutputWithId(
+            ingredients=converted_ingredients_with_id,
+        )
+
+        return ExtractAndLabelAndCalculateNutrientWithId(
+            ingredients=extracted_with_id,
+            cuisine_type=input_data.cuisine_type,
+            allergen_labels=AllergenLabelingOutput(allergen_labels=allergens),
+            diet_labels=diet_output,
+            nutrients=nutrients,
+            burning_rate=burning_rate,
+            serving_size=serving_size,
+        )
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
+
+
 @app.post("/generate-allergen-labels",response_model=AllergenLabelingOutput)
 async def generate_allergen_labels(input_data: FoodLabelingInput):
     timer = StepTimer()
@@ -1292,8 +1434,8 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
     
-@app.post("/extract-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
-async def extract_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
+@app.post("/extract-combo-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
+async def extract_combo_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
     """
     Full pipeline:
       1) Extract ingredients
@@ -1483,8 +1625,8 @@ async def conversion_factors(request: ConversionFactorsRequest) -> ConversionFac
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
 
-@app.post("/extract-Combo-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
-async def extract_Combo_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
+@app.post("/extract-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
+async def extract_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
     """
     Full pipeline:
       1) Extract ingredients
