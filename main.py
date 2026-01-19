@@ -847,7 +847,7 @@ async def generate_recipe(input_data: IngredientExtractionInput):
     
 @app.post("/calculate-nutrients", response_model=NutrientCalculationServiceOutput)
 async def calculate_nutrients(input_data: NutrientCalculationInput):
-    timer = StepTimer()
+    timer = StepTimer() 
     cost_acc = CostAccumulator()
     try:
         logger.info(f"Calculating nutrients for ingredients: {input_data.ingredients}")
@@ -898,6 +898,60 @@ async def calculate_nutrients(input_data: NutrientCalculationInput):
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
 
+
+@app.post("/serving-size-calculator", response_model=output_serving_size)
+async def serving_size_calculator(input_data: NutrientCalculationInput) -> output_serving_size:
+    """
+    Compute serving size as the sum of all ingredient weights.
+    Input format matches `/calculate-nutrients` (NutrientCalculationInput).
+
+    Steps:
+    - Convert ingredient amounts to grams using the same unit conversion logic as calculate_nutrients (unit_convertor).
+    - Sum all converted weights.
+    - Return output_serving_size(value=<sum>, unit="g")
+    """
+    timer = StepTimer()
+    cost_acc = CostAccumulator()
+    try:
+        ingredient_names: List[str] = []
+        weights: List[float] = []
+        units: List[str] = []
+
+        for ingredient in input_data.ingredients:
+            if ingredient.amount is not None and ingredient.unit is not None:
+                ingredient_names.append(ingredient.name)
+                weights.append(float(ingredient.amount))
+                units.append(ingredient.unit.value if hasattr(ingredient.unit, "value") else str(ingredient.unit))
+
+        total_weight_g = 0.0
+        if ingredient_names and weights and units:
+            from RAG.rag_portion import unit_convertor
+
+            with timer.step("unit_convertor"):
+                converted_results, convert_cost_usd = unit_convertor(
+                    text_queries=ingredient_names,
+                    weights=weights,
+                    units=units,
+                    k=1,
+                    fetch_k=1,
+                    model_name="gpt-4o-mini",
+                )
+            # unit_convertor can include an LLM fallback; capture its cost if present
+            if convert_cost_usd:
+                cost_acc.add("unit_convertor", float(convert_cost_usd), model="gpt-4o-mini")
+
+            for i in range(len(input_data.ingredients)):
+                if i < len(converted_results) and converted_results[i]:
+                    converted_weight = converted_results[i][-1]
+                    if isinstance(converted_weight, (int, float)) and converted_weight > 0:
+                        total_weight_g += float(converted_weight)
+        else:
+            # No convertible entries; return 0g
+            total_weight_g = 0.0
+
+        return output_serving_size(value=round(total_weight_g, 2), unit="g")
+    finally:
+        _write_run_log(timer, cost_acc, LOG_DIR)
     
 @app.post("/generate-allergen-labels",response_model=AllergenLabelingOutput)
 async def generate_allergen_labels(input_data: FoodLabelingInput):
