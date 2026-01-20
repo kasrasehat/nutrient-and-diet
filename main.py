@@ -1472,7 +1472,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         _write_run_log(timer, cost_acc, LOG_DIR)
     
 @app.post("/extract-combo-ingredients-label-and-calculate-nutrients", response_model=ExtractAndLabelAndCalculateNutrient)
-async def extract_combo_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
+def extract_combo_ingredients_label_and_calculate_nutrients(request: IngredientNutrientRequest):
     """
     Full pipeline:
       1) Extract ingredients
@@ -1488,20 +1488,25 @@ async def extract_combo_ingredients_label_and_calculate_nutrients(request: Ingre
             cost_acc.add("food_decomposer", float(food_dec_cost_usd), model="food_decomposer_llm")
         decomposed_items = decomposed_requests.items
         if len(decomposed_items) > 1:
-            async def _run_item(item: IngredientNutrientRequest):
+            def _run_item_sync(item: IngredientNutrientRequest):
+                print(f"Running item: {item.dish_name}")
                 item_timer = StepTimer()
                 item_cost = CostAccumulator()
-                result = await _run_full_pipeline_for_request(
-                    item,
-                    item_timer,
-                    item_cost,
-                    include_rag_cost=True,
+                result = asyncio.run(
+                    _run_full_pipeline_for_request(
+                        item,
+                        item_timer,
+                        item_cost,
+                        include_rag_cost=True,
+                    )
                 )
+                print(f"Result: {result.ingredients.dish_name}")
                 return result, item_cost
 
-            results_with_costs = await asyncio.gather(
-                *[_run_item(item) for item in decomposed_items]
-            )
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(8, len(decomposed_items))) as executor:
+                futures = [executor.submit(_run_item_sync, item) for item in decomposed_items]
+                results_with_costs = [f.result() for f in futures]
             results = []
             for idx, (result, item_cost) in enumerate(results_with_costs, start=1):
                 results.append(result)
@@ -1513,7 +1518,7 @@ async def extract_combo_ingredients_label_and_calculate_nutrients(request: Ingre
 
             return _combine_combo_results(request, results)
 
-        return await _run_full_pipeline_for_request(request, timer, cost_acc, include_rag_cost=True)
+        return asyncio.run(_run_full_pipeline_for_request(request, timer, cost_acc, include_rag_cost=True))
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Full pipeline failed: {str(e)}")
