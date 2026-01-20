@@ -327,6 +327,17 @@ class SubIngredient(BaseModel):
         default=None,
         description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
     )
+
+
+class SubIngredient_with_ID(BaseModel):
+    id: int = Field(description="Stable sub-ingredient ID provided by the client")
+    name: str = Field(description="Name of the sub-ingredient inside a composite ingredient")
+    amount: float = Field(description="Estimated amount per serving")
+    unit: UnitEnum_all_units = Field(description="Unit of measurement (supports extended units)")
+    cook_method: Optional[CookMethodEnum] = Field(
+        default=None,
+        description="How this sub-ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
+    )
     
 
 class Ingredient_all_units(BaseModel):
@@ -353,7 +364,7 @@ class Ingredient_all_units_with_id(BaseModel):
         default=None,
         description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
     )
-    sub_ingredients: Optional[List[SubIngredient]] = Field(
+    sub_ingredients: Optional[List[SubIngredient_with_ID]] = Field(
         default=None,
         description="List of sub-ingredients if this is a composite ingredient"
     )
@@ -383,7 +394,7 @@ class Ingredient_with_id(BaseModel):
         default=None,
         description="How this ingredient is cooked or prepared (e.g., 'grilled', 'boiled')."
     )
-    sub_ingredients: Optional[List[SubIngredient]] = Field(
+    sub_ingredients: Optional[List[SubIngredient_with_ID]] = Field(
         default=None,
         description="List of sub-ingredients if this is a composite ingredient"
     )

@@ -16,6 +16,7 @@ from app.models.schemas import (
     IngredientExtractionOutput,
     Ingredient,
     SubIngredient,
+    SubIngredient_with_ID,
     NutrientField,
     NutrientOutput,
     NutrientCalculationInput,
@@ -998,7 +999,7 @@ async def ingredients_label_and_calculate_nutrients(input_data: IngredientsNutri
                 cost_acc.add("unit_convertor", float(convert_cost_usd), model="gpt-4o-mini")
 
         # Build converted ingredient lists (normalized to grams where possible)
-        from app.models.schemas import UnitEnum
+        from app.models.schemas import UnitEnum, UnitEnum_all_units
         converted_ingredients: List[Ingredient] = []
         converted_ingredients_with_id: List[Ingredient_with_id] = []
         total_weight_g = 0.0
@@ -1031,13 +1032,49 @@ async def ingredients_label_and_calculate_nutrients(input_data: IngredientsNutri
             if amount is None:
                 amount = 0.0
 
+            # Convert sub-ingredients while preserving IDs for output and keeping a safe unit for calculations
+            converted_subs: Optional[List[SubIngredient]] = None
+            converted_subs_with_id: Optional[List[SubIngredient_with_ID]] = None
+            if getattr(ing, "sub_ingredients", None):
+                converted_subs = []
+                converted_subs_with_id = []
+                for sub in ing.sub_ingredients:
+                    sub_amount = sub.amount
+                    sub_unit_val = sub.unit.value if hasattr(sub.unit, "value") else str(sub.unit)
+                    try:
+                        sub_unit_enum = UnitEnum(str(sub_unit_val))
+                    except Exception:
+                        sub_unit_enum = UnitEnum.gram
+                    try:
+                        sub_unit_enum_all = UnitEnum_all_units(str(sub_unit_val))
+                    except Exception:
+                        sub_unit_enum_all = UnitEnum_all_units.gram
+
+                    converted_subs.append(
+                        SubIngredient(
+                            name=sub.name,
+                            amount=float(sub_amount),
+                            unit=sub_unit_enum,
+                            cook_method=getattr(sub, "cook_method", None),
+                        )
+                    )
+                    converted_subs_with_id.append(
+                        SubIngredient_with_ID(
+                            id=int(sub.id),
+                            name=sub.name,
+                            amount=float(sub_amount),
+                            unit=sub_unit_enum_all,
+                            cook_method=getattr(sub, "cook_method", None),
+                        )
+                    )
+
             converted_ingredients.append(
                 Ingredient(
                     name=ing.name,
                     amount=float(amount),
                     unit=unit_enum,
                     cook_method=getattr(ing, "cook_method", None),
-                    sub_ingredients=None,
+                    sub_ingredients=converted_subs,
                 )
             )
             converted_ingredients_with_id.append(
@@ -1047,7 +1084,7 @@ async def ingredients_label_and_calculate_nutrients(input_data: IngredientsNutri
                     amount=float(amount),
                     unit=unit_enum,
                     cook_method=getattr(ing, "cook_method", None),
-                    sub_ingredients=None,
+                    sub_ingredients=converted_subs_with_id,
                 )
             )
 
