@@ -526,6 +526,14 @@ class IngredientsNutrientInput(BaseModel):
         "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS", None
     ] = Field(default="USDA", description="Source of the food data")
     cuisine_type: Optional[str] = None
+    serving_size: Optional[WeightField] = Field(
+        default=WeightField(value=100, unit="g"),
+        description=(
+            "Requested portion size for nutrient calculation. "
+            "Examples: 100 g, 300 g, 500 ml, or 'per_serve'. "
+            "If omitted, the system defaults to 100 g of the final dish."
+        ),
+    )
     ingredients: List[Ingredient_all_units_with_id]
 
 

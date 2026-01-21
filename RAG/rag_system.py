@@ -381,7 +381,7 @@ def try_extract_single_ingredient_from_dataset(
         logger.warning(f"single-ingredient shortcut similarity failed for {dish_name!r}: {e}")
         return None
 
-    if sim < float(similarity_threshold or 0.0) or dish_name.lower() not in candidate.lower():
+    if sim < float(similarity_threshold or 0.0) and dish_name.lower() not in candidate.lower():
         logger.info(
             f"[SINGLE_ING] miss dish={dish_name_original!r} candidate={candidate!r} "
             f"sim={sim:.4f} threshold={similarity_threshold}"
@@ -436,7 +436,7 @@ def try_extract_single_ingredient_from_dataset(
         except (ValueError, TypeError):
             ss_val = 100.0
         ss_unit = str(md.get("serving_size_unit", "g"))
-        
+        # if md["branded_food_category"] == "soda":
         ing_out, ing_cost = extract_branded_food_ingredients(
             dish_name=dish_name,
             ingredients_text=str(md.get("ingredients", "")),

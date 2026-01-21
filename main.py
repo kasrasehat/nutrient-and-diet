@@ -95,7 +95,7 @@ def _validate_serving_size(serving_size: Any) -> None:
     value = getattr(serving_size, "value", None)
     # In case a request type doesn't have a numeric value, don't block it here.
     if value is None:
-        return
+        raise HTTPException(status_code=400, detail="value should be determined")
     try:
         if float(value) <= 0:
             raise HTTPException(status_code=400, detail="value should be over than 0")
@@ -972,6 +972,7 @@ async def ingredients_label_and_calculate_nutrients(input_data: IngredientsNutri
     cost_acc = CostAccumulator()
     try:
         dish_name = "custom_ingredients"
+        _validate_serving_size(input_data.serving_size)
 
         ingredient_names: List[str] = []
         weights: List[float] = []
@@ -1088,7 +1089,37 @@ async def ingredients_label_and_calculate_nutrients(input_data: IngredientsNutri
                 )
             )
 
-        serving_size = output_serving_size(value=round(total_weight_g, 1), unit="g")
+        # If user provided a serving size in g/ml, scale all ingredient amounts to match it.
+        scale_coef = None
+        serving_size_value = round(total_weight_g, 1)
+        serving_size_unit = "g"
+        if getattr(input_data, "serving_size", None):
+            input_serving_unit = input_data.serving_size.unit
+            input_serving_value = input_data.serving_size.value
+            if input_serving_unit in {"g", "ml"} and input_serving_value is not None:
+                target_size = float(input_serving_value)
+                serving_size_value = round(target_size, 1)
+                serving_size_unit = input_serving_unit
+                if total_weight_g > 0 and target_size > 0:
+                    scale_coef = target_size / total_weight_g
+
+        if scale_coef and scale_coef != 1:
+            for ing in converted_ingredients:
+                if ing.amount is not None:
+                    ing.amount = float(ing.amount) * scale_coef
+                if getattr(ing, "sub_ingredients", None):
+                    for sub in ing.sub_ingredients or []:
+                        if sub.amount is not None:
+                            sub.amount = float(sub.amount) * scale_coef
+            for ing in converted_ingredients_with_id:
+                if ing.amount is not None:
+                    ing.amount = float(ing.amount) * scale_coef
+                if getattr(ing, "sub_ingredients", None):
+                    for sub in ing.sub_ingredients or []:
+                        if sub.amount is not None:
+                            sub.amount = float(sub.amount) * scale_coef
+
+        serving_size = output_serving_size(value=serving_size_value, unit=serving_size_unit)
 
         # Calculate nutrients
         with timer.step("calculate_dish_nutrients"):
