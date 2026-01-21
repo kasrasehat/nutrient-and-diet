@@ -520,12 +520,14 @@ def extract_branded_food_ingredients(
     5. Estimate the amount/weight of each ingredient such that:
        - The sum of all ingredient amounts equals the Total Serving Size value (exactly).
        - The amounts follow the descending order (first ingredient has most weight).
+       - The serving size unit should be one of the following: g, ml, per_serve with respect to the ingredient.
+       for example, soda serving size unit is "ml" but if sugar is present in the ingredient list, the serving size unit for sugar should be "g".
     6. Return the list of ingredients.
     
     Output Format:
     - dish_name: Use the provided dish name.
     - ingredients: List of ingredients with 'name', 'amount', 'unit'.
-      - 'unit' should match the Serving Size Unit.
+      - 'unit' (should be "g" or "ml". If not provided, use "g").
       - 'sub_ingredients' should be None or empty.
     """
 
