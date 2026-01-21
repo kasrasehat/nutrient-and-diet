@@ -261,13 +261,13 @@ CATEGORY_RULES = {
 
     # Macros
     "Protein": {"mode": "pick", "name": "protein"},
-    "Carbohydrate": {"mode": "priority", "names": ["carbohydrate, by difference", "carbohydrates"], "preferred_unit": "g"},
+    "Total Carbohydrate": {"mode": "priority", "names": ["carbohydrate, by difference", "carbohydrates"], "preferred_unit": "g"},
     
     # "Starches": {"mode": "pick", "name": "starch"},
     "Fiber": {"mode": "priority", "names": ["fiber, total dietary", "Total dietary fiber (AOAC 2011.25)"], "preferred_unit": "g"},
 
     # Sugars
-    "Sugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
+    "TotalSugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
 
     # Cholesterol
     "Cholesterol": {"mode": "pick", "name": "cholesterol"},
@@ -359,10 +359,11 @@ CATEGORY_RULES = {
         "names": [
             "vitamin k (phylloquinone)",
             "vitamin k (dihydrophylloquinone)",
+            "vitamin k (menaquinone-4)",
         ],
     },
-    "Vitamin k2": {"mode": "pick", "name": "vitamin k (menaquinone-4)"},
-    "Vitamin B4": {"mode": "sum", "names": ["choline, total", "choline, free"]},
+    # "Vitamin k2": {"mode": "pick", "name": "vitamin k (menaquinone-4)"},
+    # "Vitamin B4": {"mode": "sum", "names": ["choline, total", "choline, free"]},
     # "Beta-carotene": {"mode": "pick", "name": "carotene, beta"},
 
     # Minerals
