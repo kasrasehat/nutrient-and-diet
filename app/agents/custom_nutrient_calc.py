@@ -354,7 +354,7 @@ CATEGORY_RULES = {
             "tocotrienol, delta",
         ],
     },
-    "Vitamin k1": {
+    "Vitamin K": {
         "mode": "sum",
         "names": [
             "vitamin k (phylloquinone)",
