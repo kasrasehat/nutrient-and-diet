@@ -267,7 +267,7 @@ CATEGORY_RULES = {
     "Fiber": {"mode": "priority", "names": ["fiber, total dietary", "Total dietary fiber (AOAC 2011.25)"], "preferred_unit": "g"},
 
     # Sugars
-    "TotalSugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
+    "Total Sugars": {"mode": "sum", "names": ["total sugars", "sugars, total"]},
 
     # Cholesterol
     "Cholesterol": {"mode": "pick", "name": "cholesterol"},
