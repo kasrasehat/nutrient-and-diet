@@ -1515,6 +1515,7 @@ def extract_combo_ingredients_label_and_calculate_nutrients(request: IngredientN
     cost_acc = CostAccumulator()
     try:
         decomposed_requests, food_dec_cost_usd = food_decomposer(request)
+        logger.info("decomposition ended")
         if food_dec_cost_usd:
             cost_acc.add("food_decomposer", float(food_dec_cost_usd), model="food_decomposer_llm")
         decomposed_items = decomposed_requests.items

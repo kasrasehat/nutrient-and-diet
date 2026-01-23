@@ -38,6 +38,8 @@ Rules:
   dish_name, description (optional), cuisine_type (optional), source, serving_size.
 - If you return multiple items, set serving_size to {"value": 1, "unit": "per_serve"}
   for each item unless a specific size is explicitly provided.
+- if the serving size is not provided, set it to {"value": 1, "unit": "per_serve"}
+- if the serving size is provided like this {"value": 250, "unit": "g"}, it is only for main food. serving_size for drink/side will be {"value": 1, "unit": "per_serve"} unless they are mentioned explicitly.
 - Do NOT include ingredients or nutrition data.
 """
 

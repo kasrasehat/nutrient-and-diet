@@ -436,6 +436,11 @@ def try_extract_single_ingredient_from_dataset(
         except (ValueError, TypeError):
             ss_val = 100.0
         ss_unit = str(md.get("serving_size_unit", "g"))
+        if ss_unit not in ['g', 'ml']:
+            if ss_unit == 'MLT':
+                ss_unit="ml"
+            else:
+                ss_unit='g'
         # if md["branded_food_category"] == "soda":
         ing_out, ing_cost = extract_branded_food_ingredients(
             dish_name=dish_name,
