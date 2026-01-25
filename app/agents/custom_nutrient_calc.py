@@ -1,5 +1,6 @@
 import openai
 import ast
+import re
 from openai import OpenAI
 from typing import List, Dict, Any, Optional, Tuple
 from agents import Agent, Runner, Handoff, Tool, function_tool
@@ -27,12 +28,166 @@ def _convert_to_grams(amount: float, unit: str) -> float:
     return float(amount)
 
 
+def _normalize_nutrient_name(name: Optional[str]) -> str:
+    if not name:
+        return ""
+    normalized = str(name).strip().lower()
+    normalized = normalized.replace("_", " ").replace("-", " ")
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized
+
+
+def _normalize_unit(unit: Optional[str]) -> str:
+    if not unit:
+        return ""
+    normalized = str(unit).strip().lower()
+    normalized = normalized.replace("μ", "u").replace("µ", "u")
+    return normalized
+
+
+_MICRONUTRIENT_NAMES = {
+    "cholesterol",
+    "caffeine",
+    "vitamin a",
+    "vitamin d",
+    "vitamin e",
+    "vitamin k1",
+    "vitamin k 1",
+    "vitamin b1",
+    "vitamin b 1",
+    "vitamin b2",
+    "vitamin b 2",
+    "vitamin b3",
+    "vitamin b 3",
+    "vitamin b5",
+    "vitamin b 5",
+    "vitamin b6",
+    "vitamin b 6",
+    "vitamin b9",
+    "vitamin b 9",
+    "vitamin b12",
+    "vitamin b 12",
+    "vitamin b4",
+    "vitamin b 4",
+    "vitamin c",
+    "calcium",
+    "iron",
+    "magnesium",
+    "potassium",
+    "sodium",
+    "phosphorus",
+    "zinc",
+    "selenium",
+    "copper",
+    "manganese",
+}
+
+
+def _round_nutrient_value(
+    nutrient_name: Optional[str],
+    unit: Optional[str],
+    value: Optional[float],
+) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return value
+
+    name_norm = _normalize_nutrient_name(nutrient_name)
+    unit_norm = _normalize_unit(unit)
+
+    # Fatty acids (Omega-3 / Omega-6)
+    if "omega 3" in name_norm or "omega 6" in name_norm:
+        return round(v, 1) if v >= 1 else round(v, 2)
+
+    # Calories (kcal)
+    if "calorie" in name_norm or unit_norm in {"kcal", "kcal."}:
+        return float(round(v))
+
+    # Cholesterol & Sodium (mg)
+    if name_norm in {"cholesterol", "sodium"}:
+        return float(round(v)) if v >= 10 else round(v, 1)
+
+    # Macronutrients (grams)
+    if (
+        "protein" in name_norm
+        or "carbohydrate" in name_norm
+        or "carb" in name_norm
+        or "fiber" in name_norm
+        or "fibre" in name_norm
+        or "sugar" in name_norm
+        or "fat" in name_norm
+    ):
+        if v >= 10:
+            return float(round(v))
+        return round(v, 1)
+
+    # Micronutrients (mg / mcg)
+    if name_norm in _MICRONUTRIENT_NAMES:
+        if unit_norm == "mg":
+            return round(v, 1)
+        if unit_norm in {"mcg", "ug"}:
+            return round(v, 1) if v < 1 else float(round(v))
+
+    # Default fallback
+    return round(v, 3)
+
+
+def _round_ingredient_amount(amount: Optional[float], unit: Optional[str]) -> Optional[float]:
+    if amount is None:
+        return None
+    try:
+        v = float(amount)
+    except (TypeError, ValueError):
+        return amount
+
+    unit_norm = _normalize_unit(unit)
+    if unit_norm not in {"g", "ml"}:
+        return round(v, 2)
+
+    if v >= 100:
+        return float(round(v))
+    if v >= 10:
+        return round(v, 1)
+    if v >= 1:
+        return round(v, 1)
+    return round(v, 2)
+
+
+def _apply_rounding_rules_to_output(
+    nutrients: NutrientOutput,
+    ingredients: Optional[List[SimpleIngredient]] = None,
+) -> None:
+    if ingredients:
+        for ing in ingredients:
+            ing.amount = _round_ingredient_amount(getattr(ing, "amount", None), getattr(ing, "unit", None))
+            if getattr(ing, "sub_ingredients", None):
+                for sub_ing in ing.sub_ingredients:
+                    sub_ing.amount = _round_ingredient_amount(
+                        getattr(sub_ing, "amount", None),
+                        getattr(sub_ing, "unit", None),
+                    )
+
+    for nutrient in nutrients.nutrients:
+        nutrient.value = _round_nutrient_value(
+            nutrient.nutrientName,
+            nutrient.unit,
+            nutrient.value,
+        )
+
+
 def _map_results_to_output(dish_name: str, raw_results: List[Dict]) -> NutrientOutput:
     fields: List[NutrientField] = []
     for item in raw_results or []:
         raw_name = str(item.get("nutrient_name", "")).strip()
         unit = str(item.get("unit", "")).strip()
-        value = round(float(item.get("value", 0.0) or 0.0), 3)
+        try:
+            raw_value = float(item.get("value", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            raw_value = 0.0
+        value = _round_nutrient_value(raw_name, unit, raw_value)
         key = raw_name.lower()
         try:
             fields.append(
@@ -147,12 +302,12 @@ def build_totals_from_batches(all_nutrient_outputs: List[Any]) -> Dict[str, Nutr
             if new_name not in totals:
                 totals[new_name] = NutrientField(
                     nutrientName=name,
-                    value=round(value, 3),
+                    value=_round_nutrient_value(name, unit, value),
                     unit=unit,
                     source=getattr(f, "source", "USDA"),
                 )
             elif new_name in totals and unit == totals[new_name].unit:
-                totals[new_name].value += round(value, 3)
+                totals[new_name].value += float(_round_nutrient_value(name, unit, value) or 0.0)
             elif new_name in totals and unit != totals[new_name].unit:
                 logger.warning(
                     f"Unit mismatch for {new_name} in batch sum. {unit} != {totals[new_name].unit}"
@@ -407,7 +562,7 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
             results.append(
                 NutrientField(
                     nutrientName=category,
-                    value=round(float(nf.value), 3),
+                    value=_round_nutrient_value(category, nf.unit, nf.value),
                     unit=nf.unit,
                     source=nf.source or "USDA",
                 )
@@ -422,6 +577,7 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
                 continue
 
             nf_sum.nutrientName = category
+            nf_sum.value = _round_nutrient_value(category, nf_sum.unit, nf_sum.value)
             # If preferred_unit specified but not found in any input, unit may be empty.
             # You can enforce a default here if you want.
             results.append(nf_sum)
@@ -443,7 +599,7 @@ def aggregate_to_target_categories(all_nutrient_outputs: List[Any]) -> List[Nutr
             results.append(
                 NutrientField(
                     nutrientName=category,
-                    value=round(float(chosen_nf.value), 3),
+                    value=_round_nutrient_value(category, chosen_nf.unit, chosen_nf.value),
                     unit=chosen_nf.unit or (preferred_unit or ""),
                     source=chosen_nf.source or "USDA",
                 )
@@ -579,7 +735,7 @@ def calculate_branded_food_nutrients(
                 continue
             final_nutrients.append(NutrientField(
                 nutrientName=category,
-                value=round(float(nf.value), 3),
+                value=_round_nutrient_value(category, nf.unit, nf.value),
                 unit=nf.unit,
                 source=nf.source or "USDA",
             ))
@@ -591,6 +747,7 @@ def calculate_branded_food_nutrients(
             if not nf_sum:
                 continue
             nf_sum.nutrientName = category
+            nf_sum.value = _round_nutrient_value(category, nf_sum.unit, nf_sum.value)
             final_nutrients.append(nf_sum)
             
         elif mode == "priority":
@@ -617,7 +774,7 @@ def calculate_branded_food_nutrients(
             if chosen_nf:
                 final_nutrients.append(NutrientField(
                     nutrientName=category,
-                    value=round(float(chosen_nf.value), 3),
+                    value=_round_nutrient_value(category, chosen_nf.unit, chosen_nf.value),
                     unit=chosen_nf.unit,
                     source=chosen_nf.source or "USDA",
                 ))

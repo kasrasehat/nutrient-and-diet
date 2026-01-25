@@ -47,7 +47,11 @@ from app.agents.nutrient_calc import nutrient_calc_agent
 from app.agents.labeling_agent import allergen_labeling_agent, diet_labeling_agent
 from app.agents.custom_allergen_find import _sanitize_allergen_id
 from app.agents.custom_allergen_labeling import detect_allergens_llm
-from app.agents.custom_nutrient_calc import calculate_dish_nutrients
+from app.agents.custom_nutrient_calc import (
+    calculate_dish_nutrients,
+    _round_nutrient_value,
+    _apply_rounding_rules_to_output,
+)
 from app.agents.custom_ingred_find import extract_ingredients_direct, find_weight_per_serve
 from app.agents.custom_diet_labeling import detect_diets
 from app.agents.custom_food_decomposer import food_decomposer
@@ -317,7 +321,7 @@ def _merge_nutrients(outputs: List[NutrientOutput], dish_name: str) -> NutrientO
     merged = []
     for key in order:
         nf = totals[key]
-        nf.value = round(float(nf.value), 3)
+        nf.value = _round_nutrient_value(nf.nutrientName, nf.unit, nf.value)
         merged.append(nf)
     return NutrientOutput(dish_name=dish_name, nutrients=merged)
 
@@ -431,6 +435,7 @@ def _combine_combo_results(
     combined_nutrients = _merge_nutrients(nutrient_outputs, request.dish_name)
     combined_allergens = AllergenLabelingOutput(allergen_labels=sorted(allergens))
     combined_diets = DietLabelingOutput(diet_labels=sorted(diets))
+    _apply_rounding_rules_to_output(combined_nutrients, combined_output.ingredients)
 
     return ExtractAndLabelAndCalculateNutrient(
         ingredients=combined_output,
@@ -543,13 +548,15 @@ async def _run_full_pipeline_for_request(
 
             # Scale ingredients and nutrients back to requested amount.
             for ing in extracted.ingredients:
-                ing.amount = round(ing.amount * inv_weight_factor, 2)
+                ing.amount = (ing.amount or 0.0) * inv_weight_factor
                 if ing.sub_ingredients:
                     for sub_ing in ing.sub_ingredients:
-                        sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
+                        sub_ing.amount = (sub_ing.amount or 0.0) * inv_weight_factor
 
             for nutrient in nutrients.nutrients:
-                nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+                nutrient.value = (nutrient.value or 0.0) * inv_weight_factor
+
+            _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
             burning_rate = round(burning_rate * inv_weight_factor, 1)
             total_cost_usd = ingred_cost_usd + cost_usd
@@ -725,13 +732,15 @@ async def _run_full_pipeline_for_request(
 
     # Scale to requested serve
     for ing in extracted.ingredients:
-        ing.amount = round(ing.amount * inv_weight_factor, 2)
+        ing.amount = (ing.amount or 0.0) * inv_weight_factor
         if ing.sub_ingredients:
             for sub_ing in ing.sub_ingredients:
-                sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
+                sub_ing.amount = (sub_ing.amount or 0.0) * inv_weight_factor
 
     for nutrient in nutrients.nutrients:
-        nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+        nutrient.value = (nutrient.value or 0.0) * inv_weight_factor
+
+    _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
     burning_rate = round(burning_rate * inv_weight_factor, 1)
 
@@ -1805,13 +1814,15 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
                 # Scale ingredients and nutrients back to requested amount.
                 for ing in extracted.ingredients:
-                    ing.amount = round(ing.amount * inv_weight_factor, 2)
+                    ing.amount = (ing.amount or 0.0) * inv_weight_factor
                     if ing.sub_ingredients:
                         for sub_ing in ing.sub_ingredients:
-                            sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
+                            sub_ing.amount = (sub_ing.amount or 0.0) * inv_weight_factor
 
                 for nutrient in nutrients.nutrients:
-                    nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+                    nutrient.value = (nutrient.value or 0.0) * inv_weight_factor
+
+                _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
                 burning_rate = round(burning_rate * inv_weight_factor, 1)
                 total_cost_usd = ingred_cost_usd + cost_usd
@@ -1983,13 +1994,15 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
         # Scale to requested serve
         for ing in extracted.ingredients:
-            ing.amount = round(ing.amount * inv_weight_factor, 2)
+            ing.amount = (ing.amount or 0.0) * inv_weight_factor
             if ing.sub_ingredients:
                 for sub_ing in ing.sub_ingredients:
-                    sub_ing.amount = round(sub_ing.amount * inv_weight_factor, 2)
+                    sub_ing.amount = (sub_ing.amount or 0.0) * inv_weight_factor
 
         for nutrient in nutrients.nutrients:
-            nutrient.value = round(nutrient.value * inv_weight_factor, 3)
+            nutrient.value = (nutrient.value or 0.0) * inv_weight_factor
+
+        _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
         burning_rate = round(burning_rate * inv_weight_factor, 1)
 

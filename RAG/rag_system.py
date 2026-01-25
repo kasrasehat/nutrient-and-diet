@@ -739,6 +739,18 @@ def _mmr_search_by_vector(
     return list(docs)
 
 
+def _exclude_market_acquisition(docs: List[Any]) -> List[Any]:
+    filtered = []
+    for doc in docs or []:
+        try:
+            data_type = doc.metadata.get("data_type")
+        except Exception:
+            data_type = None
+        if data_type != "market_acquistion":
+            filtered.append(doc)
+    return filtered
+
+
  # Helper function for retry logic with comprehensive error logging
 def retry_with_logging(func_name, func, *args, **kwargs):
     max_retries = 3
@@ -1539,7 +1551,7 @@ def _heuristic_cook_type(text: str) -> str:
 def run_query_batch(
     vectordb_state, 
     text_queries: List[str], 
-    k: int = 3, 
+    k: int = 5, 
     fetch_k: int = 5, 
     weights: List[float] = None
 ) -> List[List[Dict[str, Any]]]:
@@ -1587,6 +1599,16 @@ def run_query_batch(
                 k,
                 fetch_k
             )
+            res_text_vector = _exclude_market_acquisition(res_text_vector)
+            if not res_text_vector:
+                retry_vector = _mmr_search_by_vector(
+                    vectordb_state["text_db"],
+                    embedding,
+                    10,
+                    10
+                )
+                retry_vector = _exclude_market_acquisition(retry_vector[5:10])
+                res_text_vector = retry_vector
             query_results.extend(res_text_vector)
             logger.info(f"Vector search found {len(res_text_vector)} relevant chunks for query: '{query}'")
         except Exception as e:
@@ -1637,14 +1659,14 @@ def run_query(vectordb_state, text_query: str, k: int = 3, fetch_k: int = 5, wei
     logger.info(f"Vector-by-embedding search found {len(res_text_vector)} results")
     all_results = []
     all_results.extend(res_text_vector)
-    res_text_bm25 = retry_with_logging(
-                "find_similar_text_via_bm25",
-                find_similar_text_via_bm25,
-                vectordb_state["text_db"],
-                text_query.strip(),
-                2  # k parameter for number of results
-                )
-    all_results.extend(res_text_bm25)
+    # res_text_bm25 = retry_with_logging(
+    #             "find_similar_text_via_bm25",
+    #             find_similar_text_via_bm25,
+    #             vectordb_state["text_db"],
+    #             text_query.strip(),
+    #             2  # k parameter for number of results
+    #             )
+    # all_results.extend(res_text_bm25)
     nutrient_results = generate_llm_answer_with_references(vectordb_state, text_query, all_results, weight)
     return nutrient_results
 

@@ -45,8 +45,6 @@ system_prompt: |-
 
                         "Survey (FNDDS)" or similar survey/composite types.
 
-                        "market_acquistion"
-
                         Candidates may contain extra fields, but you must ignore them for your output.
 
                         2. Absolute constraints
