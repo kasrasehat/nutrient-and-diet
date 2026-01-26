@@ -337,6 +337,17 @@ def try_extract_single_ingredient_from_dataset(
             5,
             5,
         )
+        docs = _exclude_market_acquisition(docs)
+        if not docs:
+            docs = retry_with_logging(
+                "single_ingredient_dataset_search",
+                _mmr_search_by_vector,
+                vectordb,
+                query_vec,
+                10,
+                10,
+            )
+            docs = _exclude_market_acquisition(docs[5:10])
     except Exception as e:
         logger.warning(f"single-ingredient shortcut search failed for {dish_name!r}: {e}")
         return None

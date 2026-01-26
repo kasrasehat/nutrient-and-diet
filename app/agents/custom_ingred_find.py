@@ -515,14 +515,16 @@ def extract_branded_food_ingredients(
     Your Task:
     1. Parse the ingredient list.
     2. Remove any sub-ingredients (text inside parentheses or brackets). Keep only the main ingredient name.
-    3. The ingredients are listed in descending order by weight.
-    4. You are given a Total Serving Size (Value + Unit).
-    5. Estimate the amount/weight of each ingredient such that:
+    3. You are given a Total Serving Size (Value + Unit).
+    4. Estimate the amount/weight of each ingredient in a way that:
        - The sum of all ingredient amounts equals the Total Serving Size value (exactly).
        - The amounts follow the descending order (first ingredient has most weight).
-       - The serving size unit should be one of the following: g, ml, per_serve with respect to the ingredient.
+       - The serving size unit should be one of the following: g, ml with respect to the ingredient.
+       - Do not return zero for amount of any ingredient.
        for example, soda serving size unit is "ml" but if sugar is present in the ingredient list, the serving size unit for sugar should be "g".
-    6. Return the list of ingredients.
+    5. Return the list of given ingredients with non_zero amount and corresponding serving size unit.
+    6. you are disallowed to change, remove, or add any ingredients. 
+    7. You are disallowed to determine the amount of any ingredient to be zero.
     
     Output Format:
     - dish_name: Use the provided dish name.

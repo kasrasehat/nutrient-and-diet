@@ -51,6 +51,8 @@ _MICRONUTRIENT_NAMES = {
     "vitamin a",
     "vitamin d",
     "vitamin e",
+    "vitamin k",
+    "vitamin k ",
     "vitamin k1",
     "vitamin k 1",
     "vitamin b1",
@@ -103,7 +105,7 @@ def _round_nutrient_value(
         return round(v, 1) if v >= 1 else round(v, 2)
 
     # Calories (kcal)
-    if "calorie" in name_norm or unit_norm in {"kcal", "kcal."}:
+    if "calories" in name_norm or unit_norm in {"kcal", "kcal."}:
         return float(round(v))
 
     # Cholesterol & Sodium (mg)
@@ -143,9 +145,9 @@ def _round_ingredient_amount(amount: Optional[float], unit: Optional[str]) -> Op
     except (TypeError, ValueError):
         return amount
 
-    unit_norm = _normalize_unit(unit)
-    if unit_norm not in {"g", "ml"}:
-        return round(v, 2)
+    # unit_norm = _normalize_unit(unit)
+    # if unit_norm not in {"g", "ml"}:
+    #     return round(v, 2)
 
     if v >= 100:
         return float(round(v))

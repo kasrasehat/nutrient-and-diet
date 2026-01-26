@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 import openai
 import asyncio
 import os
+import redis
 from openai import OpenAI
 from agents import Agent, Runner, Handoff, Tool
 from agents.usage import Usage
@@ -2029,6 +2030,36 @@ def health_check():
         return {"status": "healthy"}
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
+
+
+@app.post("/cache-cleaner")
+def cache_cleaner():
+    """
+    Flush all Redis DBs used by the app, including serving-size cache (db=5).
+    Mirrors utils/reset_redis_cache.py.
+    """
+    host = os.getenv("REDIS_HOST", "localhost")
+    port = int(os.getenv("REDIS_PORT", 6379))
+    password = os.getenv("REDIS_PASSWORD")
+
+    results = {"flushed": [], "failed": []}
+    for db in (0, 1, 2, 3, 4, 5, 6, 7):
+        try:
+            kwargs = {
+                "host": host,
+                "port": port,
+                "db": db,
+                "decode_responses": True,
+            }
+            if password:
+                kwargs["password"] = password
+            client = redis.Redis(**kwargs)
+            client.flushdb()
+            results["flushed"].append(db)
+        except Exception as e:
+            results["failed"].append({"db": db, "error": str(e)})
+
+    return results
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
