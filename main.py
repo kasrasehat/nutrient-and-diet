@@ -443,7 +443,7 @@ def _combine_combo_results(
         allergen_labels=combined_allergens,
         diet_labels=combined_diets,
         nutrients=combined_nutrients,
-        burning_rate=round(total_burning_rate, 1),
+        burning_rate=round(total_burning_rate),
         serving_size=serving_size,
     )
 
@@ -559,7 +559,7 @@ async def _run_full_pipeline_for_request(
 
             _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
-            burning_rate = round(burning_rate * inv_weight_factor, 1)
+            burning_rate = round(burning_rate * inv_weight_factor)
             total_cost_usd = ingred_cost_usd + cost_usd
             cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
 
@@ -743,7 +743,7 @@ async def _run_full_pipeline_for_request(
 
     _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
-    burning_rate = round(burning_rate * inv_weight_factor, 1)
+    burning_rate = round(burning_rate * inv_weight_factor)
 
     return ExtractAndLabelAndCalculateNutrient(
         ingredients=extracted,
@@ -1382,7 +1382,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
                 for nutrient in nutrients.nutrients:
                     nutrient.value = round(nutrient.value * inv_weight_factor, 3)
 
-                burning_rate = round(burning_rate * inv_weight_factor, 1)
+                burning_rate = round(burning_rate * inv_weight_factor)
                 total_cost_usd = ingred_cost_usd + cost_usd
                 cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
                 logger.info(
@@ -1495,7 +1495,7 @@ async def extract_ingredients_calculate_nutrients(request: IngredientNutrientReq
         for nutrient in nutrients.nutrients:
             nutrient.value = round(nutrient.value * inv_weight_factor, 3)
         
-        burning_rate = round(burning_rate * inv_weight_factor, 1)
+        burning_rate = round(burning_rate * inv_weight_factor)
         
         # ---- END COST COMPUTATION ----
         logger.info("****************************************************************************************************")
@@ -1825,7 +1825,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
                 _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
-                burning_rate = round(burning_rate * inv_weight_factor, 1)
+                burning_rate = round(burning_rate * inv_weight_factor)
                 total_cost_usd = ingred_cost_usd + cost_usd
                 cost_acc.add("cache_total_cost_usd", total_cost_usd, model="cache")
 
@@ -2005,7 +2005,7 @@ async def extract_ingredients_label_and_calculate_nutrients(request: IngredientN
 
         _apply_rounding_rules_to_output(nutrients, extracted.ingredients)
 
-        burning_rate = round(burning_rate * inv_weight_factor, 1)
+        burning_rate = round(burning_rate * inv_weight_factor)
 
         return ExtractAndLabelAndCalculateNutrient(
             ingredients=extracted,

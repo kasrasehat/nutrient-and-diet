@@ -13,7 +13,7 @@ from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores.utils import filter_complex_metadata
 from langchain_community.retrievers.bm25 import BM25Retriever
 from logging_config import get_logger
-from app.models.schemas import Ingredient, IngredientExtractionOutput, IngredientNutrientRequest
+from app.models.schemas import Ingredient, IngredientExtractionOutput, IngredientNutrientRequest, NutrientField
 
 # ---- Added imports for Monta embedder ----
 from typing import Optional
@@ -466,6 +466,70 @@ def try_extract_single_ingredient_from_dataset(
             dish_name=dish_name,
             nutrients_str=str(md.get("nutrients", ""))
         )
+
+        # If ingredients contain caffeine and nutrients are lower, add ingredient caffeine amount.
+        try:
+            caffeine_ingredients = []
+            for ing in getattr(ing_out, "ingredients", []) or []:
+                if "caffein" in str(getattr(ing, "name", "")).lower():
+                    caffeine_ingredients.append(ing)
+                for sub in getattr(ing, "sub_ingredients", []) or []:
+                    if "caffein" in str(getattr(sub, "name", "")).lower():
+                        caffeine_ingredients.append(sub)
+
+            nutrients_list = getattr(nut_out, "nutrients", []) or []
+            has_caffeine_nutrient = any(
+                "caffeine" in str(getattr(nf, "nutrientName", "")).lower()
+                for nf in nutrients_list
+            )
+
+            if not has_caffeine_nutrient and len(caffeine_ingredients) > 0:
+                units = [
+                    (getattr(getattr(c_ing, "unit", None), "value", None) or str(getattr(c_ing, "unit", ""))).strip()
+                    for c_ing in caffeine_ingredients
+                    if (getattr(getattr(c_ing, "unit", None), "value", None) or str(getattr(c_ing, "unit", ""))).strip()
+                ]
+                if units and all(u == units[0] for u in units):
+                    ing_sum = 0.0
+                    for c_ing in caffeine_ingredients:
+                        try:
+                            ing_sum += float(getattr(c_ing, "amount", 0.0) or 0.0) * (100/ss_val)
+                        except (TypeError, ValueError):
+                            continue
+                    if ing_sum > 0:
+                        nutrients_list.append(
+                            NutrientField(
+                                nutrientName="Caffeine",
+                                value=ing_sum,
+                                unit=units[0],
+                                source="USDA",
+                            )
+                        )
+            else:
+                for nf in nutrients_list:
+                    if "caffeine" not in str(getattr(nf, "nutrientName", "")).lower():
+                        continue
+                    nf_unit = str(getattr(nf, "unit", "")).strip()
+                    if not nf_unit:
+                        continue
+                    ing_sum = 0.0
+                    for c_ing in caffeine_ingredients:
+                        ing_unit = str(getattr(c_ing, "unit", "")).strip()
+                        if ing_unit != nf_unit:
+                            continue
+                        try:
+                            ing_sum += float(getattr(c_ing, "amount", 0.0) or 0.0) * (100/ss_val)
+                        except (TypeError, ValueError):
+                            continue
+                    if ing_sum > 0:
+                        try:
+                            nf_value = float(getattr(nf, "value", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            nf_value = 0.0
+                        if nf_value == 0.0:
+                            nf.value = nf_value + ing_sum
+        except Exception:
+            pass
         
         total_cost = ingred_cost_usd + ing_cost
         serving_size = ss_val
