@@ -600,6 +600,11 @@ class IngredientNutrientRequest(BaseModel):
         ),
     )
 
+
+class FoodInput(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+
     
 class IngredientNutrientRequestList(BaseModel):
     items: List[IngredientNutrientRequest]
