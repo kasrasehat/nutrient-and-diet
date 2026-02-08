@@ -1,13 +1,22 @@
 import json
 import os
 import re
+import sys
 import unicodedata
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from app.models.schemas import (
+# Ensure project root is on sys.path when running this file directly.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.models.schemas import (  # noqa: E402
     FoodInput,
     IngredientNutrientRequest,
     IngredientNutrientRequestList,
+    UnitEnum_all_units,
+    WeightField,
 )
 from fastapi import HTTPException
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -32,12 +41,73 @@ _HANGUL_RE = re.compile(r"[\uAC00-\uD7AF]")
 # Common mojibake markers for UTF-8 that was decoded as Latin-1/CP1252
 _MOJIBAKE_HINT_RE = re.compile(r"[ÃÂÐÑØÙÝÞ]|â€™|â€œ|â€\x9d")
 
+_BASE_UNITS = [
+    "g",
+    "gr",
+    "gram",
+    "grams",
+    "kg",
+    "kilogram",
+    "kilograms",
+    "mg",
+    "ml",
+    "l",
+    "ltr",
+    "litr",
+    "litre",
+    "liter",
+    "litrs",
+    "litres",
+    "liters",
+    "tbsp",
+    "tsp",
+    "tablespoon",
+    "teaspoon",
+    "cup",
+    "cups",
+    "oz",
+    "ounce",
+    "ounces",
+    "lb",
+    "lbs",
+    "pound",
+    "pounds",
+    "pcs",
+    "pc",
+    "piece",
+    "pieces",
+    "pack",
+    "packs",
+    "packet",
+    "packets",
+]
+
+
+def _load_extra_units() -> List[str]:
+    path = PROJECT_ROOT / "app" / "models" / "unit_enum_extra_units.json"
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [str(x) for x in data if x]
+    except Exception:
+        return []
+
+
+def _normalize_unit_pattern(text: str) -> str:
+    s = re.sub(r"\s+", " ", text.strip().lower())
+    if not s:
+        return ""
+    return re.escape(s).replace(r"\ ", r"\s+")
+
+
+_EXTRA_UNITS = _load_extra_units()
+_UNITS_PATTERNS = [re.escape(u) for u in _BASE_UNITS]
+_UNITS_PATTERNS += [
+    p for p in (_normalize_unit_pattern(u) for u in _EXTRA_UNITS) if p
+]
+
 _UNITS_RE = re.compile(
-    r"\b("
-    r"g|gr|gram|grams|kg|kilogram|kilograms|mg|ml|l|liter|litre|"
-    r"tbsp|tsp|tablespoon|teaspoon|cup|cups|oz|ounce|ounces|lb|lbs|pound|pounds|"
-    r"pcs|pc|piece|pieces|pack|packs|packet|packets"
-    r")\b",
+    r"(?<!\w)(?:" + "|".join(_UNITS_PATTERNS) + r")(?!\w)",
     re.IGNORECASE,
 )
 
@@ -53,8 +123,18 @@ _SIZES_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MEASURE_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:" + "|".join(_BASE_UNITS) + r")\b",
+    re.IGNORECASE,
+)
 
-def _extract_food_name(text: str) -> str:
+_SIZE_PART_RE = re.compile(
+    r"(?P<amount>\d+(?:\.\d+)?)\s*(?P<unit>[a-zA-Z]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_food_name(text: str) -> Tuple[str, str]:
     """
     Very lightweight normalization to approximate the food name from a free-form label.
 
@@ -64,10 +144,14 @@ def _extract_food_name(text: str) -> str:
     """
     s = (text or "").strip().lower()
     if not s:
-        return ""
+        return "", ""
 
     # Remove bracketed parts (often brand / packaging notes)
     s = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", s)
+
+    sizes = [m.group(0).strip() for m in _MEASURE_RE.finditer(s)]
+    size = " ".join(sizes).strip()
+    s = _MEASURE_RE.sub(" ", s)
 
     # Drop numeric quantities / separators
     s = re.sub(r"\b\d+(?:\.\d+)?\b", " ", s)
@@ -81,7 +165,7 @@ def _extract_food_name(text: str) -> str:
     # Keep letters, digits, spaces, hyphens; collapse whitespace
     s = re.sub(r"[^\w\s\-]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    return s
+    return s, size
 
 
 def _score_scriptiness(s: str) -> int:
@@ -208,8 +292,8 @@ def extract_english_part(text: str) -> str:
     """
     Extract an English-only candidate from the input.
     """
-    base = _normalize_text(text)
-    tokens = _EN_TOKEN_RE.findall(base)
+    # base = _normalize_text(text)
+    tokens = _EN_TOKEN_RE.findall(text)
     candidate = " ".join(tokens).strip().lower()
     # prevent garbage outputs like "x" / "g"
     if len(candidate) < 2:
@@ -217,47 +301,114 @@ def extract_english_part(text: str) -> str:
     return candidate
 
 
-def basic_clean_english(text: str) -> str:
+def basic_clean_english(text: str) -> Tuple[str, str]:
     """
     Clean a string assuming it's English-ish already.
     Uses existing `_extract_food_name` and extra normalization.
     """
     s = _normalize_text(text)
-    s = _extract_food_name(s)  # lowercases, removes units/numbers/punct
+    s, size = _extract_food_name(s)  # lowercases, removes units/numbers/punct
     # remove leftover underscores etc and collapse
     s = re.sub(r"[_@#/$\\|]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    return s
+    return s, size
 
 
-def choose_processing_plan(raw: str) -> Tuple[str, bool]:
+def choose_processing_plan(raw: str) -> Tuple[str, str, bool]:
     """
-    Returns (candidate, needs_llm).
+    Returns (english_part, non_english_part, needs_llm).
 
-    - If there's an English part, use it.
-    - If it's mixed language, still prefer English-only part.
-    - If there's no English part, mark for LLM translation.
+    - If English exists and non-English exists, we translate the non-English part.
+    - If only English exists, no translation needed.
+    - If only non-English exists, translation needed.
     """
     raw_norm = _normalize_text(raw)
     english_part = extract_english_part(raw_norm)
-    if english_part:
-        # If mixed language or english already, we keep english tokens and clean further.
-        return basic_clean_english(english_part), False
+    english_clean, _ = basic_clean_english(english_part) if english_part else ("", "")
+
+    has_non_english = bool(_HAS_NON_ASCII_LETTER_RE.search(raw_norm))
+    if english_clean and has_non_english:
+        return english_clean, raw_norm, True
+    if english_clean:
+        return english_clean, "", False
+    if has_non_english:
+        return "", raw_norm, False
 
     # No English tokens detected -> needs LLM translation.
-    return raw_norm, True
+    return "", raw_norm, True
 
 
-def finalize_processed_name(s: str) -> str:
+def finalize_processed_name(s: str) -> Tuple[str, str]:
     """
     Final pass after either English extraction or LLM translation.
     """
-    s = basic_clean_english(s)
+    s, _ = basic_clean_english(s)
     # If still contains non-ascii (LLM failure), keep only english tokens
     if _HAS_NON_ASCII_LETTER_RE.search(s):
         s = extract_english_part(s) or s
-        s = basic_clean_english(s)
-    return s
+        s, _ = basic_clean_english(s)
+    return s, _
+
+
+def _parse_size_to_amount_unit(size: str) -> Tuple[Optional[float], Optional[str]]:
+    if not size:
+        return None, None
+    match = _SIZE_PART_RE.search(size)
+    if not match:
+        return None, None
+
+    amount = float(match.group("amount"))
+    unit_raw = match.group("unit").lower()
+
+    unit_map = {
+        "g": "g",
+        "gr": "g",
+        "gram": "g",
+        "grams": "g",
+        "kg": "g",
+        "kilogram": "g",
+        "kilograms": "g",
+        "mg": "mg",
+        "ml": "ml",
+        "l": "l",
+        "ltr": "l",
+        "litr": "l",
+        "litre": "l",
+        "liter": "l",
+        "litrs": "l",
+        "litres": "l",
+        "liters": "l",
+        "tbsp": "tbsp",
+        "tablespoon": "tbsp",
+        "tsp": "tsp",
+        "teaspoon": "tsp",
+        "cup": "cup",
+        "cups": "cup",
+        "oz": "oz",
+        "ounce": "oz",
+        "ounces": "oz",
+        "lb": "lb",
+        "lbs": "lb",
+        "pound": "lb",
+        "pounds": "lb",
+        "pc": "piece",
+        "pcs": "piece",
+        "piece": "piece",
+        "pieces": "piece",
+        "pack": "package",
+        "packs": "package",
+        "packet": "packet",
+        "packets": "packet",
+    }
+
+    unit = unit_map.get(unit_raw)
+    if unit == "g" and unit_raw in {"kg", "kilogram", "kilograms"}:
+        amount *= 1000.0
+
+    allowed_units = {e.value for e in UnitEnum_all_units}
+    if unit not in allowed_units:
+        return None, None
+    return amount, unit
 
 
 def prepare_translation_input(name: str) -> Tuple[str, str, str, bool]:
@@ -265,34 +416,13 @@ def prepare_translation_input(name: str) -> Tuple[str, str, str, bool]:
     Single-input helper:
     returns (translation_text, translation_lang, initial_processed, needs_llm).
     """
-    candidate, needs_llm = choose_processing_plan(name)
+    english_part, non_english_part, needs_llm = choose_processing_plan(name)
     if needs_llm:
-        return candidate, detect_language(candidate), "", True
-    return "", "unknown", finalize_processed_name(candidate), False
-
-
-def prepare_translation_inputs(names: List[str]) -> Tuple[List[str], List[int], List[str], List[str]]:
-    """
-    For a list of raw names:
-    - returns (needs_translation_texts, indices, initial_processed, translation_langs)
-    where initial_processed has same length as names (filled with best-effort candidates or "")
-    and indices map translation_texts back to the input rows.
-    """
-    translation_texts: List[str] = []
-    translation_indices: List[int] = []
-    translation_langs: List[str] = []
-    initial_processed: List[str] = [""] * len(names)
-
-    for i, raw in enumerate(names):
-        candidate, needs_llm = choose_processing_plan(raw)
-        if needs_llm:
-            translation_texts.append(candidate)
-            translation_indices.append(i)
-            translation_langs.append(detect_language(candidate))
-        else:
-            initial_processed[i] = finalize_processed_name(candidate)
-
-    return translation_texts, translation_indices, initial_processed, translation_langs
+        translation_text = non_english_part
+        translation_lang = detect_language(non_english_part)
+        initial_processed, size = finalize_processed_name(english_part) if english_part else ("", "")
+        return translation_text, translation_lang, initial_processed, True
+    return "", "unknown", finalize_processed_name(english_part)[0], False
 
 
 def translate_to_english_batch(
@@ -334,7 +464,7 @@ def translate_to_english_batch(
         "model_kwargs": {"response_format": {"type": "json_object"}},
     }
     if chosen_model == "gpt-5":
-        _llm_kwargs["reasoning"] = {"effort": "low"}
+        _llm_kwargs["reasoning"] = {"effort": "minimal"}
 
     llm = ChatOpenAI(**_llm_kwargs)
 
@@ -359,8 +489,7 @@ def translate_to_english_batch(
             + "Translate the input to English ONLY.\n"
             "Return a JSON object with exactly one key: \"english\".\n"
             "Rules:\n"
-            "- Output only the product name in English.\n"
-            "- Remove quantities/units (e.g., 250g, 1L, 2 pcs), packaging notes, and extra symbols.\n"
+            "- Output the product name in English, including quantities/units (e.g., 250g, 1L, 2 pcs), packaging notes, and extra symbols.\n"
             "- If the input contains both English and another language, keep only the English meaning.\n"
             "- Do not include explanations.\n"
         )
@@ -396,12 +525,17 @@ def translate_to_english_batch(
 def _run_demo(food: FoodInput) -> IngredientNutrientRequestList:
     raw_names = [food.dish_name]
     name = food.dish_name
+    size = ""
 
     print("== Single-input helper ==")
 
     translation_text, translation_lang, initial_processed, needs_llm = (
         prepare_translation_input(name)
     )
+    translation_texts = [translation_text] if translation_text else []
+    translation_indices = [0] if translation_text else []
+    translation_langs = [translation_lang] if translation_text else []
+    initial_processed = [initial_processed]
     print(
         f"- raw={name!r} needs_llm={needs_llm} "
         f"translation_text={translation_text!r} "
@@ -409,19 +543,6 @@ def _run_demo(food: FoodInput) -> IngredientNutrientRequestList:
         f"initial_processed={initial_processed!r}"
     )
 
-    print("\n== Preprocessor ==")
-
-    processed_name = finalize_processed_name(name)
-    processed = IngredientNutrientRequest(
-        dish_name=processed_name,
-        description=food.description,
-    )
-    print(f"- raw={name!r} -> dish_name={processed.dish_name!r}")
-
-    print("\n== Batch helper ==")
-    translation_texts, translation_indices, initial_processed, translation_langs = (
-        prepare_translation_inputs(raw_names)
-    )
     rag_llm_model = "gpt-4o-mini"
     translate_with_llm = True
     # Translate only when needed
@@ -429,32 +550,45 @@ def _run_demo(food: FoodInput) -> IngredientNutrientRequestList:
         # cfg format is used to match user's snippet style
         cfg = {"rag_llm_model": rag_llm_model} if rag_llm_model else {"rag_llm_model": "gpt-4o-mini"}
         try:
-            translated = translate_to_english_batch(
+            translated_texts = translate_to_english_batch(
                 translation_texts,
                 source_languages=translation_langs,
                 cfg=cfg,
                 api_key=os.getenv("OPENAI_API_KEY"),
             )
+            translated_text = translated_texts[0] if translated_texts else ""
+            _, size = basic_clean_english(translated_text)
         except Exception as e:
             raise HTTPException(
                 status_code=400,
                 detail=f"LLM translation failed. Ensure OPENAI_API_KEY is set in .env/env vars. Error: {e}",
             )
-        for idx, translated_text in zip(translation_indices, translated):
-            initial_processed[idx] = finalize_processed_name(translated_text)
+        if translation_indices:
+            initial_processed[translation_indices[0]] = finalize_processed_name(translated_text)[0]
+            
     else:
         # no translation: just finalize anything still empty using best-effort extraction
         for i, val in enumerate(initial_processed):
             if not val:
-                initial_processed[i] = finalize_processed_name(raw_names[i])
-    print("translation_texts:", translation_texts)
-    print("translation_indices:", translation_indices)
-    print("translation_langs:", translation_langs)
-    print("initial_processed:", initial_processed)
+                initial_processed[i] = finalize_processed_name(raw_names[i])[0]
+                size = finalize_processed_name(raw_names[i])[1]
 
+    print("\n== Preprocessor ==")
+
+    amount, unit = _parse_size_to_amount_unit(size)
+    print(f"- extracted size={size!r} amount={amount!r} unit={unit!r}")
+
+    processed_name = initial_processed[0]
+    processed = IngredientNutrientRequest(
+        dish_name=processed_name,
+        description=food.description,
+    )
+    if amount and unit:
+        processed.serving_size = WeightField(value=amount, unit=unit)
+    print(f"- raw={name!r} -> dish_name={processed.dish_name!r}")
     return IngredientNutrientRequestList(items=[processed])
 
 
 if __name__ == "__main__":
-    _run_demo(FoodInput(dish_name="Chicken Tikka Masala 250g", description=None))
+    _run_demo(FoodInput(dish_name="Ø§Ù…Ø±ÙŠÙƒØ§Ù†Ùˆ Ø¨Ø§Ø±Ø¯ Tikka Masala 250g", description=None))
 
