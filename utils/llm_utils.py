@@ -167,7 +167,7 @@ def invoke_llm(
         llm_kwargs["prompt_cache_retention"] = retention
 
     if chosen_model in ["gpt-5", "gpt-5-1"]:
-        llm_kwargs["reasoning"] = {"effort": "minimal"}
+        llm_kwargs["reasoning"] = {"effort": "low"}
 
     model = ChatOpenAI(**llm_kwargs)
     schema = output_schema or IngredientNutrientRequestList
