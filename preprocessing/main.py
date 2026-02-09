@@ -654,8 +654,8 @@ def preprocess_single(food: FoodInput) -> DemoIngredientNutrientRequest:
 
 def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
     request = IngredientNutrientRequest(
-        dish_name=food.dish_name,
-        description=food.description,
+        dish_name= _normalize_text(food.dish_name),
+        description= _normalize_text(food.description),
     )
     try:
         decomposed_requests, _ = food_decomposer(request)

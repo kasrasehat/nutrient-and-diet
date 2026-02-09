@@ -42,6 +42,8 @@ from app.models.schemas import (
     NutrientCalculationServiceOutput,
     RecipeGenerationInput,
     RecipeGenerationServiceOutput,
+    DemoIngredientNutrientRequestList,
+    FoodInput,
 )
 from app.agents.ingredient_agent import agent, decomposer
 from app.agents.nutrient_calc import nutrient_calc_agent
@@ -57,6 +59,7 @@ from app.agents.custom_ingred_find import extract_ingredients_direct, find_weigh
 from app.agents.custom_diet_labeling import detect_diets
 from app.agents.custom_food_decomposer import food_decomposer
 from app.agents.custom_recipe import recipe_generator, RecipeGeneratorRequest
+from preprocessing.main import preprocess_food
 from RAG.rag_system import get_rag_cost_summary, try_extract_single_ingredient_from_dataset
 from RAG.rag_portion import get_conversion_factors_for_query_with_match
 import json
@@ -799,6 +802,11 @@ async def extract_and_clean_ingredients(input_data: IngredientExtractionInput):
         raise HTTPException(status_code=500, detail=f"Extraction or decomposition failed: {str(e)}")
     finally:
         _write_run_log(timer, cost_acc, LOG_DIR)
+
+
+@app.post("/preprocess-food", response_model=DemoIngredientNutrientRequestList)
+def preprocess_food_service(input_data: FoodInput):
+    return preprocess_food(input_data)
 
 
 @app.post("/generate-recipe", response_model=RecipeGenerationServiceOutput)
