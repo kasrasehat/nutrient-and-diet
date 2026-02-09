@@ -12,16 +12,22 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.models.schemas import (  # noqa: E402
+    BrandRoutingDetection,
+    DemoIngredientNutrientRequest,
+    DemoIngredientNutrientRequestList,
     FoodInput,
     IngredientNutrientRequest,
     IngredientNutrientRequestList,
     UnitEnum_all_units,
     WeightField,
 )
+from app.agents.custom_food_decomposer import food_decomposer
+from concurrent.futures import ThreadPoolExecutor
 from fastapi import HTTPException
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from RAG.rag_system import OpenAITextEmbeddings
+from RAG.rag_system import OpenAITextEmbeddings, _heuristic_cook_type
+from utils.llm_utils import invoke_llm
 
 # Tokenizer for "English-ish" text extraction.
 # Include:
@@ -332,7 +338,7 @@ def choose_processing_plan(raw: str) -> Tuple[str, str, bool]:
     if english_clean:
         return english_clean, "", False
     if has_non_english:
-        return "", raw_norm, False
+        return "", raw_norm, True
 
     # No English tokens detected -> needs LLM translation.
     return "", raw_norm, True
@@ -404,11 +410,50 @@ def _parse_size_to_amount_unit(size: str) -> Tuple[Optional[float], Optional[str
     unit = unit_map.get(unit_raw)
     if unit == "g" and unit_raw in {"kg", "kilogram", "kilograms"}:
         amount *= 1000.0
+    if unit == "l" and unit_raw in {"l", "ltr", "litr", "liter", "litre", "liters", "litres", "litrs"}:
+        amount *= 1000.0
+        unit = "ml"
 
     allowed_units = {e.value for e in UnitEnum_all_units}
     if unit not in allowed_units:
         return None, None
     return amount, unit
+
+
+def _detect_brand_and_item_type(name: str) -> BrandRoutingDetection:
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return BrandRoutingDetection()
+
+    system_prompt = (
+        "You are a classifier for food names. Return JSON with keys:\n"
+        "- brand_hint: string or null. Detect brand if present in the name. Examples include "
+        "7up, sprite, redbull, san pellegrino, fentimans, vimto, kfc, subway, tim hortons.\n"
+        "- item_type: one of beverage, food, ingredient.\n"
+        "Use case-insensitive matching. If unsure, set brand_hint to null. "
+        "Use beverage for packaged drinks, ingredient for raw single items, otherwise food."
+    )
+    user_payload = {"name": cleaned}
+    try:
+        result_json, _ = invoke_llm(
+            system_prompt=system_prompt,
+            user_payload=user_payload,
+            model_name="gpt-4o-mini",
+            output_schema=BrandRoutingDetection,
+        )
+        return BrandRoutingDetection.model_validate_json(result_json)
+    except Exception:
+        return BrandRoutingDetection()
+
+
+def _build_usda_route(brand_hint: Optional[str], item_type: Optional[str]) -> List[str]:
+    if brand_hint:
+        return ["branded", "sr"]
+    if item_type == "ingredient":
+        return ["foundation", "sr"]
+    if item_type in {"food", "beverage"}:
+        return ["fndds"]
+    return []
 
 
 def prepare_translation_input(name: str) -> Tuple[str, str, str, bool]:
@@ -522,9 +567,10 @@ def translate_to_english_batch(
     return out
 
 
-def _run_demo(food: FoodInput) -> IngredientNutrientRequestList:
+def preprocess_single(food: FoodInput) -> DemoIngredientNutrientRequest:
     raw_names = [food.dish_name]
     name = food.dish_name
+    print(f"name: {name}")
     size = ""
 
     print("== Single-input helper ==")
@@ -579,16 +625,64 @@ def _run_demo(food: FoodInput) -> IngredientNutrientRequestList:
     print(f"- extracted size={size!r} amount={amount!r} unit={unit!r}")
 
     processed_name = initial_processed[0]
-    processed = IngredientNutrientRequest(
+    cook_type = _heuristic_cook_type(processed_name)
+    brand_detection = _detect_brand_and_item_type(processed_name)
+    usda_route = _build_usda_route(brand_detection.brand_hint, brand_detection.item_type)
+    processed = DemoIngredientNutrientRequest(
         dish_name=processed_name,
         description=food.description,
+        cook_method=cook_type,
+        brand_hint=brand_detection.brand_hint,
+        route_usda_branded_first=usda_route,
+        item_type=brand_detection.item_type,
     )
     if amount and unit:
         processed.serving_size = WeightField(value=amount, unit=unit)
+    else:
+        processed.serving_size = food.serving_size
     print(f"- raw={name!r} -> dish_name={processed.dish_name!r}")
-    return IngredientNutrientRequestList(items=[processed])
+    print(f"- detected cook_type={cook_type!r} from processed_name")
+    print(
+        "- detected brand_hint={!r} item_type={!r} route_usda_branded_first={!r}".format(
+            brand_detection.brand_hint,
+            brand_detection.item_type,
+            usda_route,
+        )
+    )
+    return processed
+
+
+def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
+    request = IngredientNutrientRequest(
+        dish_name=food.dish_name,
+        description=food.description,
+    )
+    try:
+        decomposed_requests, _ = food_decomposer(request)
+    except Exception:
+        decomposed_requests = IngredientNutrientRequestList(items=[request])
+
+    decomposed_items = decomposed_requests.items
+    is_combo = len(decomposed_items) > 1
+    if is_combo:
+        def _run_item_sync(item: IngredientNutrientRequest) -> DemoIngredientNutrientRequest:
+            sub_food = FoodInput(
+                dish_name=item.dish_name,
+                description=item.description,
+                serving_size=item.serving_size,
+            )
+            return preprocess_single(sub_food)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(decomposed_items))) as executor:
+            futures = [executor.submit(_run_item_sync, item) for item in decomposed_items]
+            results = [f.result() for f in futures]
+            print(DemoIngredientNutrientRequestList(items=results, is_combo=True))
+        return DemoIngredientNutrientRequestList(items=results, is_combo=True)
+
+    processed = preprocess_single(food)
+    return DemoIngredientNutrientRequestList(items=[processed], is_combo=False)
 
 
 if __name__ == "__main__":
-    _run_demo(FoodInput(dish_name="Ø§Ù…Ø±ÙŠÙƒØ§Ù†Ùˆ Ø¨Ø§Ø±Ø¯ Tikka Masala 250g", description=None))
+    preprocess_food(FoodInput(dish_name="Ø§Ù…Ø±ÙŠÙƒØ§Ù†Ùˆ Ø¨Ø§Ø±Ø¯ Tikka Masala 250g", description="thhis food is served with 7up"))
 

@@ -414,6 +414,42 @@ class IngredientExtractionOutput(BaseModel):
     description: Optional[str] = None
     cuisine_type: Optional[str] = None
 
+
+class BrandRoutingDetection(BaseModel):
+    brand_hint: Optional[str] = Field(
+        default=None,
+        description="Detected packaged-beverage brand (e.g., 7up, sprite).",
+    )
+    route_usda_branded_first: List[str] = Field(
+        default_factory=list,
+        description="Ordered USDA routing priority (e.g., ['branded', 'sr']).",
+    )
+    item_type: Literal["beverage", "food", "ingredient"] = Field(
+        default="food",
+        description="Routing hint for item type: beverage, food, or ingredient.",
+    )
+
+
+class DemoIngredientNutrientRequest(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+    serving_size: Optional["WeightField"] = Field(
+        default_factory=lambda: WeightField(value=1, unit="per_serve"),
+        description="Requested portion size for nutrient calculation in demo flow.",
+    )
+    cook_method: Optional[str] = None
+    brand_hint: Optional[str] = None
+    route_usda_branded_first: List[str] = Field(
+        default_factory=list,
+        description="Ordered USDA routing priority (e.g., ['branded', 'sr']).",
+    )
+    item_type: Optional[str] = None
+
+
+class DemoIngredientNutrientRequestList(BaseModel):
+    items: List[DemoIngredientNutrientRequest]
+    is_combo: bool = False
+
 class Ingredient_extractor_service_output(BaseModel):
     ingredients: IngredientExtractionOutput
     serving_size: output_serving_size
@@ -604,6 +640,14 @@ class IngredientNutrientRequest(BaseModel):
 class FoodInput(BaseModel):
     dish_name: str
     description: Optional[str] = None
+    serving_size: Optional[WeightField] = Field(
+        default=WeightField(value=1, unit="per_serve"),
+        description=(
+            "Requested portion size for nutrient calculation. "
+            "Examples: 100 g, 300 g, 500 ml, or 'per_serve'. "
+            "If omitted, the system defaults to 100 g of the final dish."
+        ),
+    )
 
     
 class IngredientNutrientRequestList(BaseModel):

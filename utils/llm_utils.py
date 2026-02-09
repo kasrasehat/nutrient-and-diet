@@ -1,11 +1,12 @@
 import json
 import os
 import zlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Type
 
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage
 
+from pydantic import BaseModel
 from app.models.schemas import IngredientNutrientRequestList
 from logging_config import get_logger
 
@@ -107,6 +108,7 @@ def invoke_llm(
     user_payload: Dict[str, Any],
     model_name: str,
     prompt_cache_retention: Optional[int] = None,
+    output_schema: Optional[Type[BaseModel]] = None,
 ) -> Tuple[str, float]:
     """Invoke a chat model with a JSON user payload and optional prompt caching."""
     openai_api_key = os.getenv("OPENAI_API_KEY")
@@ -165,10 +167,11 @@ def invoke_llm(
         llm_kwargs["prompt_cache_retention"] = retention
 
     if chosen_model in ["gpt-5", "gpt-5-1"]:
-        llm_kwargs["reasoning"] = {"effort": "low"}
+        llm_kwargs["reasoning"] = {"effort": "minimal"}
 
     model = ChatOpenAI(**llm_kwargs)
-    structured_llm = model.with_structured_output(IngredientNutrientRequestList, include_raw=True)
+    schema = output_schema or IngredientNutrientRequestList
+    structured_llm = model.with_structured_output(schema, include_raw=True)
 
     if use_retention:
         response = structured_llm.invoke(
