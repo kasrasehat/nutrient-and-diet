@@ -352,7 +352,6 @@ def finalize_processed_name(s: str) -> Tuple[str, str]:
     # If still contains non-ascii (LLM failure), keep only english tokens
     if _HAS_NON_ASCII_LETTER_RE.search(s):
         s = extract_english_part(s) or s
-        s, _ = basic_clean_english(s)
     return s, _
 
 
@@ -614,8 +613,8 @@ def preprocess_single(food: FoodInput) -> DemoIngredientNutrientRequest:
             
     else:
         # no translation: just finalize anything still empty using best-effort extraction
-        for i, val in enumerate(initial_processed):
-            if not val:
+        for i, val in enumerate(raw_names):
+            if val:
                 initial_processed[i] = finalize_processed_name(raw_names[i])[0]
                 size = finalize_processed_name(raw_names[i])[1]
 
@@ -679,10 +678,11 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
             print(DemoIngredientNutrientRequestList(items=results, is_combo=True))
         return DemoIngredientNutrientRequestList(items=results, is_combo=True)
 
-    processed = preprocess_single(food)
+    processed = preprocess_single(decomposed_items[0])
+    print(processed.model_dump_json())
     return DemoIngredientNutrientRequestList(items=[processed], is_combo=False)
 
 
 if __name__ == "__main__":
-    preprocess_food(FoodInput(dish_name="Ø§Ù…Ø±ÙŠÙƒØ§Ù†Ùˆ Ø¨Ø§Ø±Ø¯ Tikka Masala 250g", description="thhis food is served with 7up"))
+    preprocess_food(FoodInput(dish_name="7up, 1litr", description=""))
 

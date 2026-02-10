@@ -1620,7 +1620,7 @@ def _heuristic_cook_type(text: str) -> str:
     if any(k in t for k in ["raw", "uncooked", "sashimi", "tartare", "carpaccio"]):
         return "raw"
 
-    return "raw"
+    return None
     
 
 def run_query_batch(
