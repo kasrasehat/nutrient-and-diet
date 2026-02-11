@@ -15,13 +15,14 @@ from app.models.schemas import (  # noqa: E402
     BrandRoutingDetection,
     DemoIngredientNutrientRequest,
     DemoIngredientNutrientRequestList,
+    FoodDecomposerRequest,
     FoodInput,
     IngredientNutrientRequest,
     IngredientNutrientRequestList,
     UnitEnum_all_units,
     WeightField,
 )
-from app.agents.custom_food_decomposer import food_decomposer
+from app.agents.custom_food_decomposer import preprocess_food_decomposer
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import HTTPException
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -652,14 +653,25 @@ def preprocess_single(food: FoodInput) -> DemoIngredientNutrientRequest:
 
 
 def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
-    request = IngredientNutrientRequest(
+    # Minimal schema for decomposition: dish_name + description only.
+    request = FoodDecomposerRequest(
         dish_name= _normalize_text(food.dish_name),
         description= _normalize_text(food.description),
     )
     try:
-        decomposed_requests, _ = food_decomposer(request)
+        decomposed_requests, _ = preprocess_food_decomposer(request)
     except Exception:
-        decomposed_requests = IngredientNutrientRequestList(items=[request])
+        decomposed_requests = IngredientNutrientRequestList(
+            items=[
+                IngredientNutrientRequest(
+                    dish_name=request.dish_name,
+                    description=request.description,
+                    cuisine_type=None,
+                    source="USDA",
+                    serving_size=food.serving_size,
+                )
+            ]
+        )
 
     decomposed_items = decomposed_requests.items
     is_combo = len(decomposed_items) > 1
@@ -684,5 +696,5 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
 
 
 if __name__ == "__main__":
-    preprocess_food(FoodInput(dish_name="7up, 1litr", description=""))
+    preprocess_food(FoodInput(dish_name="coffee, xl", description=""))
 

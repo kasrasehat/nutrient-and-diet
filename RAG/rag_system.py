@@ -22,8 +22,21 @@ import sys as _sys
 from pathlib import Path as _Path
 import ast
 from langchain_core.messages import SystemMessage, HumanMessage
+from pydantic import BaseModel, Field
+from utils import llm_utils
 
 logger = get_logger(__name__)
+
+
+class _CookTypeLLMOutput(BaseModel):
+    cook_type: str = Field(
+        description=(
+            "Normalized cook method label. "
+            "One of: raw, boiled, simmered, steamed, poached, blanched, baked, roasted, "
+            "grilled, broiled, pan_fried, deep_fried, stir_fried, pressure_cooked, "
+            "slow_cooked, sous_vide, air_fried, smoked, braised, pan_boiled, cooked."
+        )
+    )
 
 # ---------------- RAG cost tracking ----------------
 
@@ -1620,7 +1633,49 @@ def _heuristic_cook_type(text: str) -> str:
     if any(k in t for k in ["raw", "uncooked", "sashimi", "tartare", "carpaccio"]):
         return "raw"
 
-    return None
+    # Fallback: ask an LLM for the most likely cook method when heuristics miss.
+    try:
+        system_prompt = """
+                            You are a food ontology assistant.
+                            Given a food/ingredient description, infer the most likely cook method.
+
+                            Return strict JSON with exactly one key:
+                            {"cook_type":"<value>"}
+
+                            Allowed values:
+                            raw, boiled, simmered, steamed, poached, blanched, baked, roasted, grilled, broiled,
+                            pan_fried, deep_fried, stir_fried, pressure_cooked, slow_cooked, sous_vide, air_fried,
+                            smoked, braised, pan_boiled, cooked
+
+                            Guidelines:
+                            - Use "raw" for items normally consumed uncooked.
+                            - Use "cooked" when clearly cooked but specific method is unknown.
+                            - For coffee/tea drinks without explicit cold terms, prefer "boiled".
+                            - Be conservative and pick the most common preparation method.
+                        """.strip()
+        payload = {"food_text": text}
+        raw_json, _cost_usd = llm_utils.invoke_llm(
+            system_prompt=system_prompt,
+            user_payload=payload,
+            model_name="gpt-4o-mini",
+            prompt_cache_retention="24h",
+            output_schema=_CookTypeLLMOutput,
+        )
+        parsed = _CookTypeLLMOutput.model_validate_json(raw_json)
+        llm_ct = str(parsed.cook_type or "").strip().lower().replace("-", "_").replace(" ", "_")
+        allowed = {
+            "raw", "boiled", "simmered", "steamed", "poached", "blanched", "baked",
+            "roasted", "grilled", "broiled", "pan_fried", "deep_fried", "stir_fried",
+            "pressure_cooked", "slow_cooked", "sous_vide", "air_fried", "smoked",
+            "braised", "pan_boiled", "cooked",
+        }
+        if llm_ct in allowed:
+            return llm_ct
+    except Exception as e:
+        logger.warning(f"_heuristic_cook_type LLM fallback failed for {text!r}: {e}")
+
+    # Final safe fallback to avoid None propagation.
+    return "raw"
     
 
 def run_query_batch(

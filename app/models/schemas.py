@@ -306,6 +306,24 @@ class WeightField(BaseModel):
     )
 
 
+class WeightFieldLoose(BaseModel):
+    """
+    Decomposer-only WeightField where unit can be ANY string.
+    Do NOT replace WeightField with this; other services depend on WeightField's strict units.
+    """
+
+    value: float = Field(
+        description=(
+            "Numeric portion size value, e.g. 100, 300, 500. "
+            "If unit is not a standard unit, the value still represents a count/size."
+        )
+    )
+    unit: Optional[str] = Field(
+        default=None,
+        description="Portion unit as free text (e.g., 'g', 'ml', 'per_serve', 'xlarge', 'pieces').",
+    )
+
+
 class IngredientExtractionInput(BaseModel):
     dish_name: str
     description: Optional[str] = None
@@ -637,6 +655,35 @@ class IngredientNutrientRequest(BaseModel):
     )
 
 
+class IngredientNutrientRequestLooseServingSize(BaseModel):
+    """
+    Decomposer-only output schema: same fields as IngredientNutrientRequest,
+    but serving_size.unit is NOT restricted to a fixed Literal set.
+    """
+
+    dish_name: str
+    description: Optional[str] = None
+    cuisine_type: Optional[str] = None
+    source: Literal[
+        "CNF", "USDA", "AUSNUT", "McCance", "CIQUAL", "NUBEL",
+        "FOODIE", "KORFCT", "JAPANFCT", "NUTTAB", "INFOODS", "ASIAFOODS"
+    ] = Field(default="USDA", description="Source of the food")
+    serving_size: Optional[WeightFieldLoose] = Field(
+        default=None,
+        description="Optional decomposed serving size (unit can be free text).",
+    )
+
+
+class FoodDecomposerRequest(BaseModel):
+    """
+    Minimal schema for the food decomposer call.
+    Intentionally only includes dish_name and description.
+    """
+
+    dish_name: str
+    description: Optional[str] = None
+
+
 class FoodInput(BaseModel):
     dish_name: str
     description: Optional[str] = None
@@ -652,6 +699,10 @@ class FoodInput(BaseModel):
     
 class IngredientNutrientRequestList(BaseModel):
     items: List[IngredientNutrientRequest]
+
+
+class IngredientNutrientRequestLooseServingSizeList(BaseModel):
+    items: List[IngredientNutrientRequestLooseServingSize]
 
 
 class ExtractAndCalculateNutrient(BaseModel):
