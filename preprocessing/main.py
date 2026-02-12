@@ -17,6 +17,7 @@ from app.models.schemas import (  # noqa: E402
     DemoIngredientNutrientRequestList,
     FoodDecomposerRequest,
     FoodInput,
+    FoodInputloss,
     IngredientNutrientRequest,
     IngredientNutrientRequestList,
     UnitEnum_all_units,
@@ -678,7 +679,7 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
     is_combo = len(decomposed_items) > 1
     if is_combo:
         def _run_item_sync(item: IngredientNutrientRequest) -> DemoIngredientNutrientRequest:
-            sub_food = FoodInput(
+            sub_food = FoodInputloss(
                 dish_name=item.dish_name,
                 description=item.description,
                 serving_size=item.serving_size,
@@ -697,5 +698,5 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
 
 
 if __name__ == "__main__":
-    preprocess_food(FoodInput(dish_name="ط§ظ…ط±ظٹظƒط§ظ†ظˆ ط¨ط§ط±ط¯ xlarge- coffee", description="MEDIUM COFFEE"))
+    preprocess_food(FoodInput(dish_name="americano xlarge and coffee", description="MEDIUM COFFEE"))
 

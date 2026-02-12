@@ -451,8 +451,8 @@ class BrandRoutingDetection(BaseModel):
 class DemoIngredientNutrientRequest(BaseModel):
     dish_name: str
     description: Optional[str] = None
-    serving_size: Optional["WeightField"] = Field(
-        default_factory=lambda: WeightField(value=1, unit="per_serve"),
+    serving_size: Optional["WeightFieldLoose"] = Field(
+        default_factory=lambda: WeightFieldLoose(value=1, unit="per_serve"),
         description="Requested portion size for nutrient calculation in demo flow.",
     )
     cook_method: Optional[str] = None
@@ -695,6 +695,19 @@ class FoodInput(BaseModel):
             "If omitted, the system defaults to 100 g of the final dish."
         ),
     )
+    
+
+class FoodInputloss(BaseModel):
+    dish_name: str
+    description: Optional[str] = None
+    serving_size: Optional[WeightFieldLoose] = Field(
+        default=WeightFieldLoose(value=1, unit="per_serve"),
+        description=(
+            "Requested portion size for nutrient calculation. "
+            "Examples: 100 g, 300 g, 500 ml, or 'per_serve'. "
+            "If omitted, the system defaults to 100 g of the final dish."
+        ),
+    )    
 
     
 class IngredientNutrientRequestList(BaseModel):
