@@ -21,7 +21,7 @@ from app.models.schemas import (  # noqa: E402
     IngredientNutrientRequest,
     IngredientNutrientRequestList,
     UnitEnum_all_units,
-    WeightField,
+    WeightFieldLoose,
 )
 from app.agents.custom_food_decomposer import preprocess_food_decomposer
 from concurrent.futures import ThreadPoolExecutor
@@ -422,6 +422,23 @@ def _parse_size_to_amount_unit(size: str) -> Tuple[Optional[float], Optional[str
     return amount, unit
 
 
+def _normalize_serving_size(serving_size: Optional[WeightFieldLoose]) -> Optional[WeightFieldLoose]:
+    if serving_size is None:
+        return None
+    unit_raw = str(serving_size.unit or "").strip()
+    if not unit_raw:
+        return serving_size
+    unit_norm = unit_raw.lower()
+
+    if unit_norm in {"l", "ltr", "litr", "lit", "liter", "litre", "liters", "litres"}:
+        return WeightFieldLoose(value=float(serving_size.value) * 1000.0, unit="ml")
+
+    if unit_norm in {"kg", "kilogram", "kilograms"}:
+        return WeightFieldLoose(value=float(serving_size.value) * 1000.0, unit="g")
+
+    return serving_size
+
+
 def _detect_brand_and_item_type(name: str) -> BrandRoutingDetection:
     cleaned = (name or "").strip()
     if not cleaned:
@@ -507,6 +524,7 @@ def translate_to_english_batch(
     _llm_kwargs = {
         "model": chosen_model,
         "temperature": 0.1,
+        "top_p": 1,
         "openai_api_key": resolved_key,
         "model_kwargs": {"response_format": {"type": "json_object"}},
     }
@@ -639,9 +657,9 @@ def preprocess_single(food: FoodInput) -> DemoIngredientNutrientRequest:
         item_type=brand_detection.item_type,
     )
     if amount and unit:
-        processed.serving_size = WeightField(value=amount, unit=unit)
+        processed.serving_size = _normalize_serving_size(WeightFieldLoose(value=amount, unit=unit))
     else:
-        processed.serving_size = food.serving_size
+        processed.serving_size = _normalize_serving_size(food.serving_size)
     print(f"- raw={name!r} -> dish_name={processed.dish_name!r}")
     print(f"- detected cook_type={cook_type!r} from processed_name")
     print(
@@ -698,5 +716,5 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
 
 
 if __name__ == "__main__":
-    preprocess_food(FoodInput(dish_name="americano xlarge and coffee", description="MEDIUM COFFEE"))
+    preprocess_food(FoodInput(dish_name="7up 1.5Litr", description=""))
 

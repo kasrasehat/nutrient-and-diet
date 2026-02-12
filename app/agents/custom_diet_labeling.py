@@ -89,6 +89,7 @@ def run_diet_llm_batch(input_json: str, model_name: str) -> Dict[str, Dict[str, 
     _llm_kwargs: Dict[str, Any] = {
         "model": chosen_model,
         "temperature": 0.1,
+        "top_p": 1,
         "openai_api_key": api_key,
         "model_kwargs": {"response_format": {"type": "json_object"}},
     }

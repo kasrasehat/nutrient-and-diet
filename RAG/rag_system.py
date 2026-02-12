@@ -255,6 +255,7 @@ def _llm_choose_best_dataset_candidate(
     llm = ChatOpenAI(
         model=model_name,
         temperature=0.0,
+        top_p=1,
         openai_api_key=api_key,
         model_kwargs={"response_format": {"type": "json_object"}},
     )
@@ -1225,6 +1226,7 @@ def generate_llm_answer_with_references_batch(
         _llm_kwargs = {
             "model": chosen_model,
             "temperature": 0.1,
+            "top_p": 1,
             "openai_api_key": api_key,
             "model_kwargs": {"response_format": {"type": "json_object"}},
         }
@@ -1464,6 +1466,7 @@ def generate_llm_answer_with_references(vectordb_state, text_query: str, all_res
     _llm_kwargs: Dict[str, Any] = {
         "model": chosen_model,
         "temperature": 0.1,
+        "top_p": 1,
         "openai_api_key": api_key,
         "model_kwargs": {"response_format": {"type": "json_object"}},
     }

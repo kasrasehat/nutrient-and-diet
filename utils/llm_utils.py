@@ -157,6 +157,7 @@ def invoke_llm(
     llm_kwargs: Dict[str, Any] = {
         "model": chosen_model,
         "temperature": 0,
+        "top_p": 1,
         "api_key": openai_api_key,
         "use_responses_api": True,
         "request_timeout": 60,

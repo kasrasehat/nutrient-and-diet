@@ -201,6 +201,7 @@ def find_weight_per_serve(
     _llm_kwargs = {
         "model": chosen_model,
         "temperature": 0,
+        "top_p": 1,
         "api_key": openai_api_key,
     }
     if chosen_model in ["gpt-5", "gpt-5-1"]:
@@ -395,6 +396,7 @@ def extract_ingredients_direct(
     _llm_kwargs: Dict[str, Any] = {
         "model": chosen_model,
         "temperature": 0,
+        "top_p": 1,
         "api_key": openai_api_key,
         # Prompt caching is implemented on the Responses API.
         "use_responses_api": True,
@@ -500,7 +502,9 @@ def extract_branded_food_ingredients(
     _llm_kwargs = {
         "model": chosen_model,
         "temperature": 0,
+        "top_p": 1,
         "api_key": openai_api_key,
+        "model_kwargs": {"top_k": 1},
     }
     if chosen_model in ["gpt-5", "gpt-5-1"]:
         _llm_kwargs["reasoning"] = {"effort": "low"}

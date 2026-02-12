@@ -193,6 +193,7 @@ def recipe_generator(
     _llm_kwargs: dict[str, Any] = {
         "model": chosen_model,
         "temperature": 0,
+        "top_p": 1,
         "api_key": openai_api_key,
     }
     if chosen_model in ["gpt-5", "gpt-5-1"]:

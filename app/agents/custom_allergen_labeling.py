@@ -59,7 +59,8 @@ def run_allergen_llm_batch(
 
     _llm_kwargs: Dict[str, Any] = {
         "model": chosen_model,
-        "temperature": 0.1,
+        "temperature": 0,
+        "top_p": 1,
         "openai_api_key": api_key,
         "model_kwargs": {"response_format": {"type": "json_object"}},
     }
