@@ -5,6 +5,7 @@ from app.models.schemas import (
     IngredientNutrientRequest,
     IngredientNutrientRequestList,
     IngredientNutrientRequestLooseServingSizeList,
+    IngredientNutrientRequestLooseServingSize,
 )
 from app.agents.food_dec_config import (
     FOOD_DEC_SYSTEM_PROMPT,
@@ -49,8 +50,8 @@ def _coerce_serving_size_to_strict(serving_size: Any) -> Optional[Dict[str, Any]
     else:
         return None
 
-    if unit_norm not in _STRICT_WEIGHT_UNITS:
-        return None
+    # if unit_norm not in _STRICT_WEIGHT_UNITS:
+    #     return None
 
     try:
         value_f = float(value)
@@ -279,7 +280,7 @@ def preprocess_food_decomposer(request: Any) -> Tuple[IngredientNutrientRequestL
         return IngredientNutrientRequestList(items=[base_request]), float(cost_usd or 0.0)
 
     default_to_per_serve = len(items) > 1
-    normalized: List[IngredientNutrientRequest] = []
+    normalized: List[IngredientNutrientRequestLooseServingSize] = []
     for item in items:
         if hasattr(item, "model_dump"):
             try:
@@ -303,7 +304,7 @@ def preprocess_food_decomposer(request: Any) -> Tuple[IngredientNutrientRequestL
             if not payload["dish_name"]:
                 continue
             try:
-                normalized.append(IngredientNutrientRequest.model_validate(payload))
+                normalized.append(IngredientNutrientRequestLooseServingSize.model_validate(payload))
                 continue
             except Exception:
                 # Fall back to existing normalizer (may still salvage values).
@@ -315,6 +316,6 @@ def preprocess_food_decomposer(request: Any) -> Tuple[IngredientNutrientRequestL
 
     if not normalized:
         logger.warning("preprocess_food_decomposer produced no valid items, falling back to original request")
-        return IngredientNutrientRequestList(items=[base_request]), float(cost_usd or 0.0)
+        return IngredientNutrientRequestLooseServingSizeList(items=[base_request]), float(cost_usd or 0.0)
 
-    return IngredientNutrientRequestList(items=normalized), float(cost_usd or 0.0)
+    return IngredientNutrientRequestLooseServingSizeList(items=normalized), float(cost_usd or 0.0)

@@ -332,6 +332,7 @@ def choose_processing_plan(raw: str) -> Tuple[str, str, bool]:
     raw_norm = _normalize_text(raw)
     english_part = extract_english_part(raw_norm)
     english_clean, _ = basic_clean_english(english_part) if english_part else ("", "")
+    non_english_part = raw_norm.replace(english_clean, "").strip()
 
     has_non_english = bool(_HAS_NON_ASCII_LETTER_RE.search(raw_norm))
     if english_clean and has_non_english:
@@ -343,7 +344,7 @@ def choose_processing_plan(raw: str) -> Tuple[str, str, bool]:
 
     # No English tokens detected -> needs LLM translation.
     return "", raw_norm, True
-
+ 
 
 def finalize_processed_name(s: str) -> Tuple[str, str]:
     """
@@ -696,5 +697,5 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
 
 
 if __name__ == "__main__":
-    preprocess_food(FoodInput(dish_name="coffee, xl", description=""))
+    preprocess_food(FoodInput(dish_name="ط§ظ…ط±ظٹظƒط§ظ†ظˆ ط¨ط§ط±ط¯ xlarge- coffee", description="MEDIUM COFFEE"))
 
