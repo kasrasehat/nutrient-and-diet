@@ -467,7 +467,7 @@ def _detect_brand_and_item_type(name: str) -> BrandRoutingDetection:
 
 def _build_usda_route(brand_hint: Optional[str], item_type: Optional[str]) -> List[str]:
     if brand_hint:
-        return ["branded", "sr"]
+        return ["sr", "branded"]
     if item_type == "ingredient":
         return ["foundation", "sr"]
     if item_type in {"food", "beverage"}:
