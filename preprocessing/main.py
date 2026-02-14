@@ -291,7 +291,6 @@ def _normalize_text(s: str) -> str:
     s = unicodedata.normalize("NFKC", s)
     # common separators/symbols to spaces
     s = re.sub(r"[_@#/$\\|]+", " ", s)
-    s = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -523,7 +522,7 @@ def translate_to_english_batch(
 
     _llm_kwargs = {
         "model": chosen_model,
-        "temperature": 0.1,
+        "temperature": 0,
         "top_p": 1,
         "openai_api_key": resolved_key,
         "model_kwargs": {"response_format": {"type": "json_object"}},
@@ -716,5 +715,5 @@ def preprocess_food(food: FoodInput) -> DemoIngredientNutrientRequestList:
 
 
 if __name__ == "__main__":
-    preprocess_food(FoodInput(dish_name="7up 1.5Litr", description=""))
+    preprocess_food(FoodInput(dish_name="waffle(large)", description=""))
 
