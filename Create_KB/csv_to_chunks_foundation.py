@@ -27,7 +27,7 @@ def get_data_directories(project_root: Path) -> List[Path]:
     return [
         # data_root / "FoodData_Central_branded_food_csv_2025-04-24",
         # data_root / "FoodData_Central_csv_2025-04-24",
-        data_root / "FoodData_Central_foundation_food_csv_2025-04-24",
+        data_root / "FoodData_Central_sr_legacy_food_csv_2018-04",
         # data_root / "FoodData_Central_sr_legacy_food_csv_2018-04",
     ]
 
@@ -85,7 +85,7 @@ def should_include_record(fdc_id: str, data_type: str, seen_ids: Set[str]) -> bo
     if fdc_id in seen_ids:
         return False
     dt = (data_type or "").strip().lower()
-    if dt in {"sample_food", "sub_sample_food", "market_acquisition"}:
+    if dt in {"sample_food", "sub_sample_food", "market_acquisition", "agricultural_acquisition"}:
         return False
     return True
 
@@ -329,7 +329,7 @@ def integrate(filename: str) -> None:
             time.perf_counter() - step_start,
         )
 
-    output_path = project_root / "data" / "complete" / "without_branded_food_completed.json"
+    output_path = project_root / "data" / "updated_data" / "chunks" / "sr_legacy_food.jsonl"
     write_jsonl(output_records, output_path)
 
     logger.info(
